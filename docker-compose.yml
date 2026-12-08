@@ -1,0 +1,14 @@
+services:
+  api:
+    build: .
+    ports: ["8000:8000"]
+    env_file: [.env]
+    environment:
+      ATLAS_DB: /data/atlas.db
+    volumes: ["atlas-data:/data"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/dashboard')"]
+      interval: 15s
+      retries: 5
+volumes:
+  atlas-data:

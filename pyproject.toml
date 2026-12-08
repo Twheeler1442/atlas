@@ -1,0 +1,25 @@
+[project]
+name = "atlas-workflows"
+version = "0.1.0"
+description = "ATLAS: durable, approval-gated AI workflow orchestration with fault-injection evaluation"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.6,<3",
+    "fastapi>=0.110,<1",
+    "uvicorn[standard]>=0.30,<1",
+    "numpy>=1.26,<3",
+    "scikit-learn>=1.4,<2",
+    "lightgbm>=4.3,<5",
+]
+
+[project.optional-dependencies]
+llm = ["anthropic>=0.40"]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[tool.setuptools.packages.find]
+include = ["atlas*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["."]

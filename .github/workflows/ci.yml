@@ -1,0 +1,22 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest
+      - name: Evaluation (133 fault-injection scenarios must all pass)
+        run: |
+          python -m eval.run_eval
+          python -c "import json,sys; s=json.load(open('eval/results.json'))['summary']; sys.exit(0 if s['verified_pass']==s['scenarios'] and s['duplicate_crm_deliveries']==0 else 1)"
