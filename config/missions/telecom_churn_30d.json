@@ -1,0 +1,29 @@
+{
+  "mission_id": "churn_30d",
+  "version": 1,
+  "dataset_version_id": "SET_AT_CREATION",
+  "objective": "Predict which subscribers cancel within 30 days of each monthly snapshot",
+  "purpose": "Rank subscribers by churn risk so a retention team can prioritize outreach",
+  "task_type": "binary_classification",
+  "target": "churn_30d",
+  "positive_label": 1,
+  "entity_key": "subscriber_id",
+  "prediction_timestamp": "snapshot_date",
+  "horizon_days": 30,
+  "excluded_features": [],
+  "validation": {
+    "strategy": "temporal",
+    "holdout": "locked",
+    "holdout_fraction": 0.2,
+    "validation_fraction": 0.2,
+    "n_folds": 3,
+    "seed": 42
+  },
+  "metric": {"name": "average_precision", "direction": "maximize", "min_improvement": 0.0},
+  "model_families": ["prior_baseline", "logistic"],
+  "search": {"logistic": {"C": [0.01, 0.1, 1.0, 10.0]}},
+  "budget": {"max_trials": 10, "max_workers": 1, "max_run_seconds": 1800, "max_task_attempts": 3, "trial_timeout_seconds": 300},
+  "data_policy": {"raw_external_transfer": false},
+  "deployment": {"requires_user_approval": true},
+  "autonomy_mode": "copilot"
+}
