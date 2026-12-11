@@ -9,14 +9,31 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      ATLAS_ENV: ci
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
-      - run: python -m pytest
-      - name: Evaluation (133 fault-injection scenarios must all pass)
+      - name: Lint and format
         run: |
-          python -m eval.run_eval
-          python -c "import json,sys; s=json.load(open('eval/results.json'))['summary']; sys.exit(0 if s['verified_pass']==s['scenarios'] and s['duplicate_crm_deliveries']==0 else 1)"
+          ruff check .
+          ruff format --check .
+      - name: Tests (unit, invariants, integration incl. a real worker kill, security)
+        run: python -m pytest
+      - name: Flagship demo (synthetic data, no network, no LLM)
+        run: |
+          python -m atlas.cli demo --inline-worker | tee demo.txt
+          grep -q "run run_.* -> blocked" demo.txt
+          grep -q "denied: trial tasks may not read the protected holdout" demo.txt
+          grep -q "second look denied" demo.txt
+          grep -q "matched: True" demo.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: demo-report
+          path: |
+            demo.txt
+            reports/*.md

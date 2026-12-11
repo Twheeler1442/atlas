@@ -1,105 +1,415 @@
-"""Command line: init, demo, worker, serve.
+"""ATLAS command line. Every command goes through atlas.service; nothing here touches state directly."""
 
-  python -m atlas.cli init                 create the database, seed synthetic data, train the model
-  python -m atlas.cli demo                 the flagship demo: fault, crash, recovery, deny, approve, audit
-  python -m atlas.cli worker RUN_ID [--faults JSON] [--takeover]
-  python -m atlas.cli serve                API + dashboard on :8000
-"""
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+import time
+from pathlib import Path
+from typing import Any
 
-from . import data, db, model
-from .engine import Engine
-from .faults import FaultPlan
-from .spec import WorkflowSpec
+from atlas.contracts import Disposition, FindingStatus
+from atlas.data_engine.synthetic import DATA_DICTIONARY, SyntheticConfig, generate
+from atlas.evidence.report import run_report
+from atlas.service import Atlas, CommandRejected, IngestionError
 
-ALL_TOOLS = ["sql_read", "serviceability_api", "rules_engine", "propensity_score", "verifier", "stage_export", "request_approval", "commit_export"]
-
-
-def demo_spec(key: str, zips: list[str]) -> WorkflowSpec:
-    return WorkflowSpec(workflow_id=key, goal="Stage eligible new serviceable addresses for the weekly mailer campaign",
-                        target_zips=zips, as_of="2026-12-07", allowed_tools=ALL_TOOLS, idempotency_key=key)
+TEMPLATE = Path(__file__).resolve().parent.parent / "config" / "missions" / "telecom_churn_30d.json"
 
 
-def cmd_init(_):
-    con = db.connect()
-    db.init(con)
-    data.seed_business_data(con)
-    m = model.train()
-    model.save(m)
-    print(f"database {db.db_path()} seeded; model {m.version}")
-    print(json.dumps(m.metrics, indent=2))
+def _print(obj: Any) -> None:
+    print(json.dumps(obj, indent=2, default=str))
 
 
-def cmd_worker(a):
-    con = db.connect()
-    faults = FaultPlan(**json.loads(a.faults)) if a.faults else FaultPlan()
-    print(Engine(con, faults=faults, sleeper=lambda s: None).run(a.run_id, takeover=a.takeover))
+def _worker(run_id: str | None, inline: bool) -> None:
+    if inline:
+        from atlas.experiment_engine.worker import Worker
+
+        Worker(Atlas(), worker_id="worker-inline").run_until_idle(run_id)
+        return
+    cmd = [sys.executable, "-m", "apps.worker.main", "--until-idle"]
+    if run_id:
+        cmd += ["--run", run_id]
+    root = Path(__file__).resolve().parent.parent
+    env = {**os.environ, "PYTHONPATH": str(root) + os.pathsep + os.environ.get("PYTHONPATH", "")}
+    env.setdefault("ATLAS_LOG_LEVEL", "WARNING")
+    proc = subprocess.run(cmd, cwd=root, env=env)
+    if proc.returncode != 0:
+        print(f"worker process exited with {proc.returncode}")
 
 
-def cmd_demo(_):
-    con = db.connect()
-    db.init(con)
-    if not con.execute("SELECT COUNT(*) FROM candidate_addresses").fetchone()[0]:
-        data.seed_business_data(con)
-    say = lambda s: print(f"\n== {s}")
-    # Run 1: the serviceability API fails twice, then the worker process is killed after staging.
-    s1 = demo_spec(f"demo_w50_{db.new_id('k')}", ["80903", "80904", "80905", "80906"])
-    rid = Engine(con).submit(s1, actor="ops")
-    say(f"run 1 {rid}: serviceability API times out twice; worker process is killed right after staging")
-    faults = {"serviceability_timeouts": 2, "crash_at": "stage:after_effect", "hard_process_crash": True}
-    p = subprocess.run([sys.executable, "-m", "atlas.cli", "worker", rid, "--faults", json.dumps(faults)], capture_output=True, text=True)
-    print(f"worker exit code {p.returncode} (137 = killed)")
-    say("a fresh worker resumes from the checkpoint")
-    print("state:", Engine(con, sleeper=lambda s: None).run(rid, takeover=True))
-    print("tasks:", [(r["name"], r["status"], r["attempt"], r["error_code"]) for r in con.execute("SELECT * FROM task_runs WHERE run_id=? ORDER BY started_at", (rid,))])
-    staged = con.execute("SELECT COUNT(*), COUNT(DISTINCT address_id) FROM staged_exports WHERE run_id=?", (rid,)).fetchone()
-    print(f"staged rows {staged[0]}, distinct {staged[1]} (no duplicates after the crash)")
-    a1 = con.execute("SELECT * FROM approval_requests WHERE run_id=?", (rid,)).fetchone()
-    # Run 2: different ZIPs, will be denied.
-    s2 = demo_spec(f"demo_w50b_{db.new_id('k')}", ["80907", "80908"])
-    r2 = Engine(con).submit(s2, actor="ops")
-    Engine(con, sleeper=lambda s: None).run(r2)
-    a2 = con.execute("SELECT * FROM approval_requests WHERE run_id=?", (r2,)).fetchone()
-    say(f"review: run 1 proposes {a1['n_records']} addresses, run 2 proposes {a2['n_records']}")
-    e = Engine(con, sleeper=lambda s: None)
-    e.decide(a2["approval_id"], "denied", actor="thomas", role="approver", reason="ZIP 80908 already mailed this month")
-    print("run 2:", e.run(r2))
-    e.decide(a1["approval_id"], "approved", actor="thomas", role="approver")
-    print("run 1:", e.run(rid))
-    say("audit trail for run 1")
-    for r in con.execute("SELECT actor, action, detail FROM audit_log WHERE run_id=? ORDER BY seq", (rid,)):
-        print(f"  {r['actor']:<18} {r['action']:<28} {(r['detail'] or '')[:90]}")
-    print("\nCRM deliveries for run 1:", con.execute("SELECT COUNT(*) FROM crm_received WHERE run_id=?", (rid,)).fetchone()[0],
-          "| for run 2:", con.execute("SELECT COUNT(*) FROM crm_received WHERE run_id=?", (r2,)).fetchone()[0])
+# ------------------------------------------------------------------ commands
 
 
-def cmd_serve(a):
+def cmd_init(args) -> None:
+    a = Atlas()
+    print(f"metadata: {a.settings.db_path}\nartifacts: {a.settings.artifact_root}")
+
+
+def cmd_generate(args) -> None:
+    df, manifest = generate(SyntheticConfig(seed=args.seed))
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out, index=False, lineterminator="\n")
+    out.with_suffix(".manifest.json").write_text(
+        json.dumps({**manifest, "data_dictionary": DATA_DICTIONARY}, indent=2)
+    )
+    print(f"{len(df)} rows -> {out} (manifest: {out.with_suffix('.manifest.json')})")
+
+
+def cmd_ingest(args) -> None:
+    a = Atlas()
+    pid = a.ensure_project(args.project)
+    p = Path(args.path)
+    dv = a.ingest(pid, p.name, p.read_bytes())
+    _print({k: dv[k] for k in ("id", "content_hash", "n_rows", "n_columns", "duplicate_of")})
+
+
+def cmd_mission(args) -> None:
+    a = Atlas()
+    pid = a.ensure_project(args.project)
+    contract = json.loads(Path(args.template).read_text())
+    contract["dataset_version_id"] = args.dataset
+    mv = a.create_mission_version(
+        pid, contract, created_by=args.actor, reason="initial contract from template"
+    )
+    print(mv["id"])
+
+
+def cmd_investigate(args) -> None:
+    out = Atlas().investigate(args.mission_version)
+    _findings_table(out["findings"])
+
+
+def _findings_table(findings: list[dict]) -> None:
+    for f in findings:
+        cols = ",".join(f["affected_columns"]) or "-"
+        print(
+            f"  {f['finding_id']}  {f['severity']:<8} {f['status']:<9} {f['check']:<34} {cols:<24} {f['summary']}"
+        )
+
+
+def cmd_findings(args) -> None:
+    _findings_table(Atlas().findings(args.mission_version))
+
+
+def cmd_resolve(args) -> None:
+    f = Atlas().disposition(
+        args.finding, Disposition(status=args.status, actor=args.actor, rationale=args.rationale)
+    )
+    print(f"{f['finding_id']} -> {f['status']}")
+
+
+def cmd_apply(args) -> None:
+    mv = Atlas().apply_accepted_findings(args.mission_version, actor=args.actor)
+    print(mv["id"] if mv else "nothing to apply")
+
+
+def cmd_run(args) -> None:
+    a = Atlas()
+    snap = a.start_run(args.mission_version, actor=args.actor, approve_plan=args.approve)
+    print(f"{snap['run']['id']} {snap['run']['state']}")
+    for r in snap["blocked_reasons"]:
+        print(f"  blocked: {r}")
+    if args.work and snap["run"]["state"] == "running":
+        _worker(snap["run"]["id"], args.inline_worker)
+        _status(a, snap["run"]["id"])
+
+
+def cmd_approve(args) -> None:
+    Atlas().approve_plan(args.run, actor=args.actor)
+    print("approved")
+
+
+def cmd_worker(args) -> None:
+    _worker(args.run, inline=True)
+
+
+def _status(a: Atlas, run_id: str) -> None:
+    s = a.run_snapshot(run_id)
+    print(f"run {run_id}: {s['run']['state']} ({s['run']['outcome'] or '-'})")
+    for t in s["tasks"]:
+        print(
+            f"  {t['name']:<26} {t['state']:<10} attempt {t['attempt']}/{t['max_attempts']} {t['error'] or ''}"
+        )
+
+
+def cmd_status(args) -> None:
+    _status(Atlas(), args.run)
+
+
+def cmd_lock(args) -> None:
+    a = Atlas()
+    out = a.lock_selection(args.run, actor=args.actor, trial_id=args.trial, rationale=args.rationale or "")
+    print(f"locked {out['protocol']['candidate']['trial_id']} (protocol {out['protocol_hash'][:16]})")
+    if args.work:
+        _worker(args.run, args.inline_worker)
+        _status(a, args.run)
+
+
+def cmd_reproduce(args) -> None:
+    a = Atlas()
+    run_id = a.reproduce(args.trial, actor=args.actor)
+    _worker(run_id, args.inline_worker)
+    _print(a.reproduction_result(run_id))
+
+
+def cmd_report(args) -> None:
+    text = run_report(Atlas(), args.run)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text)
+        print(f"report -> {args.out}")
+    else:
+        print(text)
+
+
+def cmd_serve(args) -> None:
     import uvicorn
-    uvicorn.run("atlas.api:app", host=a.host, port=a.port)
+
+    a = Atlas()
+    uvicorn.run("apps.api.main:app", host=a.settings.host, port=a.settings.port, log_level="info")
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(prog="atlas")
-    sub = ap.add_subparsers(required=True)
-    sub.add_parser("init").set_defaults(fn=cmd_init)
-    sub.add_parser("demo").set_defaults(fn=cmd_demo)
-    w = sub.add_parser("worker")
-    w.add_argument("run_id")
-    w.add_argument("--faults")
-    w.add_argument("--takeover", action="store_true")
-    w.set_defaults(fn=cmd_worker)
-    s = sub.add_parser("serve")
-    s.add_argument("--host", default="127.0.0.1")
-    s.add_argument("--port", type=int, default=8000)
-    s.set_defaults(fn=cmd_serve)
-    a = ap.parse_args(argv)
-    a.fn(a)
+# ------------------------------------------------------------------ flagship demo
+
+
+def cmd_demo(args) -> None:
+    """The Phase 0-2 slice in one command: synthetic data with planted traps, investigation, a blocked
+    run, recorded decisions, a new mission version, a real experiment, a locked holdout and a reproduction."""
+    actor = "user:demo"
+    a = Atlas()
+    t0 = time.perf_counter()
+
+    def step(title: str) -> None:
+        print(f"\n== {title}")
+
+    step("1. generate a synthetic subscriber dataset with planted traps")
+    df, manifest = generate(SyntheticConfig(seed=args.seed))
+    csv = Path(a.settings.data_root) / f"telecom_churn_seed{args.seed}.csv"
+    csv.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(csv, index=False, lineterminator="\n")
+    traps = manifest["planted_traps"]
+    print(
+        f"{manifest['rows']} rows, {manifest['subscribers']} subscribers, positive rate {manifest['positive_rate']:.2%}"
+    )
+    print(
+        f"planted: post-outcome {traps['post_outcome_feature']['column']}, proxy {traps['target_proxy']['column']}, "
+        f"identifier {traps['row_identifier']['column']}, {traps['exact_duplicates']['count']} duplicate rows, "
+        f"{traps['future_timestamps']['count']} future timestamps"
+    )
+
+    step("2. ingest: fingerprint and register an immutable dataset version")
+    pid = a.ensure_project(args.project)
+    dv = a.ingest(pid, csv.name, csv.read_bytes())
+    print(
+        f"{dv['id']}  sha256 {dv['content_hash'][:16]}  {dv['n_rows']} x {dv['n_columns']}"
+        + (" (already registered)" if dv["duplicate_of"] else "")
+    )
+
+    step("3. mission contract v1 from the deterministic template (no LLM)")
+    contract = json.loads(TEMPLATE.read_text())
+    contract["dataset_version_id"] = dv["id"]
+    existing = a.db.one(
+        "SELECT m.current_version FROM missions m WHERE m.project_id = ? AND m.name = ?",
+        (pid, contract["mission_id"]),
+    )
+    if existing:
+        contract["version"] = existing["current_version"] + 1
+    mv = a.create_mission_version(pid, contract, created_by=actor, reason="initial contract from template")
+    print(f"{mv['id']}  {mv['mission_name']} v{mv['version']}: {contract['objective']}")
+
+    step("4. investigate: profile, quality checks, leakage radar")
+    inv = a.investigate(mv["id"])
+    _findings_table(inv["findings"])
+
+    step("5. try to start a run before resolving anything")
+    blocked = a.start_run(mv["id"], actor=actor, approve_plan=True)
+    print(f"run {blocked['run']['id']} -> {blocked['run']['state']}")
+    for r in blocked["blocked_reasons"]:
+        print(f"  {r}")
+
+    step("6. record decisions (explicit, attributed to the demo user)")
+    for f in inv["findings"]:
+        if f["status"] != FindingStatus.OPEN:
+            continue
+        if f["check"] in {
+            "post_outcome_feature",
+            "target_proxy",
+            "identifier_as_feature",
+            "exact_duplicate_rows",
+        }:
+            d = Disposition(
+                status="accepted",
+                actor=actor,
+                rationale=f"apply the recommended {f['proposed_action']['kind']}",
+            )
+        elif f["check"] == "timestamp_after_prediction_time":
+            d = Disposition(
+                status="justified",
+                actor=actor,
+                rationale="raw datetimes are not features in this plan, so the bad values cannot reach a model",
+            )
+        else:
+            continue
+        a.disposition(f["finding_id"], d)
+        print(f"  {d.status.value:<9} {f['check']} {','.join(f['affected_columns'])}")
+    mv2 = a.apply_accepted_findings(mv["id"], actor=actor)
+    print(f"mission v{mv2['version']} ({mv2['id']}): {mv2['change_reason']}")
+
+    step("7. re-investigate v2 (new dataset version without duplicates)")
+    inv2 = a.investigate(mv2["id"])
+    _findings_table(inv2["findings"])
+
+    step("8. start the run: gate passes, plan validated and approved, tasks queued")
+    snap = a.start_run(mv2["id"], actor=actor, approve_plan=True)
+    run_id = snap["run"]["id"]
+    print(f"run {run_id} -> {snap['run']['state']}, {len(snap['tasks'])} tasks")
+
+    step("9. worker executes out of process (split, baseline, 4 logistic trials, evaluation)")
+    _worker(run_id, args.inline_worker)
+    _status(a, run_id)
+    ev = a.evaluation(run_id)
+    primary = ev["primary_metric"]["name"]
+    print(f"\nleaderboard on the validation window ({primary}, 95% entity-bootstrap CI):")
+    for r in ev["leaderboard"]:
+        v = r["validation"][primary]
+        d = r.get("vs_baseline")
+        dtxt = (
+            "baseline"
+            if d is None
+            else f"+{d['delta']:.4f} vs baseline ({d['ci_low']:.4f} to {d['ci_high']:.4f})"
+        )
+        params = ",".join(f"{k}={x}" for k, x in r["params"].items() if k == "C") or "-"
+        print(
+            f"  {r['trial_id']}  {r['adapter']:<15} {params:<8} {v['value']:.4f} ({v['ci_low']:.4f} to {v['ci_high']:.4f})  {dtxt}"
+        )
+    print("recommendation: " + " ".join(ev["reasons"]))
+
+    step("10. the holdout is sealed: a direct read is refused and recorded")
+    from atlas.evaluation.holdout import HoldoutAccessDenied, open_holdout
+
+    try:
+        open_holdout(a.db, a.store, run_id=run_id, requester_kind="trial", actor="user:demo-curious")
+    except HoldoutAccessDenied as exc:
+        print(f"denied: {exc}")
+
+    step("11. lock the selection, then evaluate once on the holdout")
+    lock = a.lock_selection(run_id, actor=actor)
+    print(f"locked {lock['protocol']['candidate']['trial_id']} protocol {lock['protocol_hash'][:16]}")
+    _worker(run_id, args.inline_worker)
+    fe = a.final_evaluation(run_id)
+    s, b, d = fe["selected"][primary], fe["baseline"][primary], fe["selected_vs_baseline"]
+    print(
+        f"holdout {primary}: selected {s['value']:.4f} ({s['ci_low']:.4f} to {s['ci_high']:.4f}), baseline {b['value']:.4f}; "
+        f"improvement {d['delta']:.4f} ({d['ci_low']:.4f} to {d['ci_high']:.4f})"
+    )
+    print(
+        f"holdout ROC AUC {fe['selected']['roc_auc']['value']:.4f}, Brier {fe['selected']['brier']['value']:.4f}"
+    )
+    try:
+        open_holdout(a.db, a.store, run_id=run_id, requester_kind="final_test", actor="user:demo-second-look")
+    except HoldoutAccessDenied as exc:
+        print(f"second look denied: {exc}")
+    print(f"run state: {a.run_snapshot(run_id)['run']['state']}")
+
+    step("12. reproduce the selected trial from its manifest")
+    rr = a.reproduce(ev["recommended_trial_id"], actor=actor)
+    _worker(rr, args.inline_worker)
+    rep = a.reproduction_result(rr)
+    print(f"matched: {rep['matched']}  ({', '.join(c['check'] for c in rep['checks'] if c['passed'])})")
+    print("environment differences: " + (", ".join(rep["environment_differences"]) or "none"))
+
+    report = Path(args.report_dir) / f"{run_id}.md"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(run_report(a, run_id))
+    print(f"\nreport -> {report}\ntotal {time.perf_counter() - t0:.1f} s")
+
+
+# ------------------------------------------------------------------ parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="atlas", description="ATLAS machine learning engineering system (Phases 0-2)"
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name: str, fn, help: str) -> argparse.ArgumentParser:
+        sp = sub.add_parser(name, help=help)
+        sp.set_defaults(fn=fn)
+        sp.add_argument("--actor", default="user:cli")
+        return sp
+
+    add("init", cmd_init, "create the metadata store and artifact directories")
+    g = add("generate", cmd_generate, "write the synthetic telecom churn dataset")
+    g.add_argument("--seed", type=int, default=7)
+    g.add_argument("--out", default="datasets/demo/telecom_churn.csv")
+    i = add("ingest", cmd_ingest, "register a CSV or Parquet file as an immutable dataset version")
+    i.add_argument("path")
+    i.add_argument("--project", default="demo")
+    m = add("mission", cmd_mission, "create mission contract v1 from a template")
+    m.add_argument("--project", default="demo")
+    m.add_argument("--dataset", required=True)
+    m.add_argument("--template", default=str(TEMPLATE))
+    inv = add("investigate", cmd_investigate, "profile the data and run quality and leakage checks")
+    inv.add_argument("mission_version")
+    f = add("findings", cmd_findings, "list findings for a mission version")
+    f.add_argument("mission_version")
+    r = add("resolve", cmd_resolve, "record a disposition for a finding")
+    r.add_argument("finding")
+    r.add_argument("--status", choices=["accepted", "justified", "dismissed"], required=True)
+    r.add_argument("--rationale", required=True)
+    ap = add("apply", cmd_apply, "create the next mission version from accepted findings")
+    ap.add_argument("mission_version")
+    run = add("run", cmd_run, "start a run (gated, plan validated)")
+    run.add_argument("mission_version")
+    run.add_argument("--approve", action="store_true", help="approve the validated plan now")
+    run.add_argument("--work", action="store_true", help="run a worker until the run is idle")
+    run.add_argument("--inline-worker", action="store_true")
+    a = add("approve", cmd_approve, "approve a run's plan")
+    a.add_argument("run")
+    w = add("worker", cmd_worker, "process queued tasks until idle")
+    w.add_argument("--run")
+    s = add("status", cmd_status, "show a run and its tasks")
+    s.add_argument("run")
+    lk = add("lock", cmd_lock, "lock the selection and queue the one-time holdout evaluation")
+    lk.add_argument("run")
+    lk.add_argument("--trial")
+    lk.add_argument("--rationale")
+    lk.add_argument("--work", action="store_true")
+    lk.add_argument("--inline-worker", action="store_true")
+    rp = add("reproduce", cmd_reproduce, "re-run a trial from its manifest and compare")
+    rp.add_argument("trial")
+    rp.add_argument("--inline-worker", action="store_true")
+    rep = add("report", cmd_report, "write the technical run report")
+    rep.add_argument("run")
+    rep.add_argument("--out")
+    add("serve", cmd_serve, "start the API and command center on localhost")
+    d = add("demo", cmd_demo, "run the full Phase 0-2 flagship demo")
+    d.add_argument("--seed", type=int, default=7)
+    d.add_argument("--project", default="demo")
+    d.add_argument("--report-dir", default="reports")
+    d.add_argument("--inline-worker", action="store_true")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        args.fn(args)
+    except CommandRejected as exc:
+        print("rejected:")
+        for r in exc.reasons:
+            print(f"  {r}")
+        return 2
+    except IngestionError as exc:
+        print(f"ingestion failed ({exc.code}): {exc.message}")
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
