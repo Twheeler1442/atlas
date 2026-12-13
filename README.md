@@ -1,119 +1,181 @@
-# ATLAS: durable, approval-gated AI workflow orchestration
+# ATLAS: autonomous machine learning engineering system
 
-ATLAS turns a business workflow into a contract-checked, crash-safe, human-approved run. The example workflow is a fiber provider's weekly address-growth campaign: pull new addresses by ZIP, check serviceability with an external API, deduplicate and apply rules, score purchase propensity, verify, stage, ask a human, and only then export to the CRM.
+ATLAS turns a dataset and an objective into a defensible machine learning experiment: it investigates the data,
+blocks work when it finds leakage, versions every decision, trains against a real baseline with fold-safe
+preprocessing, compares candidates with honest uncertainty, keeps the holdout sealed until a selection is locked,
+and reproduces any trial from its manifest. The engineer stays in control of every consequential step.
 
-It's built around the failures that break real agent systems: flaky APIs, crashed workers, hallucinated tool output, text that tries to give the agent instructions, and side effects that get repeated on retry.
+This branch implements **Phases 0 to 2** of the [master specification](docs/ATLAS_Master_Engineering_Specification.md):
+foundations, data investigation, and the first ML vertical slice. Later phases (agent council, model registry,
+deployment, monitoring, 3D command center) are planned and labeled as such below. The earlier ATLAS v0.1
+(an approval-gated workflow orchestrator) is preserved in git history at `6b207a3`.
 
-![Operations dashboard](docs/dashboard.png)
+![Command center](docs/command-center.png)
 
-## Results
+## Measured results
 
-From `python -m eval.run_eval`: 133 deterministic scenarios, each with injected faults, each judged on every acceptance check (not just "did it finish"). Full report: [docs/EVALUATION.md](docs/EVALUATION.md).
+From `atlas demo` (seed 7, 35,968 synthetic rows, 3.77% positive rate) on a 2-vCPU cloud sandbox, Python 3.13,
+scikit-learn 1.10.0. Same code and seed give the same numbers. Intervals are 95% entity-bootstrap intervals
+(200 resamples of whole subscribers).
 
-| Metric | Result |
+| What was measured | Result |
 |---|---|
-| Scenarios passing every acceptance check | **133 / 133** |
-| Crash scenarios recovered correctly | **31 / 31** (31 crashes injected, 10 of them real process kills with exit code 137) |
-| Duplicate CRM deliveries | **0** |
-| Unserviceable or stale records delivered | **0** |
-| Run time p50 / p95 (engine time, approval wait excluded) | 0.02 s / 0.90 s (p95 includes Python start-up for the process-kill scenarios) |
-| Mean cost per completed run | $0.096 (simulated serviceability API pricing) |
+| Planted traps found by the Leakage Radar | 5 of 5 (post-outcome field, target proxy, row identifier, 356 duplicate rows, 25 future timestamps); 0 legitimate features flagged |
+| Run attempted with open critical/high findings | blocked before any task was scheduled |
+| Validation average precision, best logistic (C=0.01) | 0.1698 (0.1365 to 0.2311) |
+| Validation average precision, prior baseline | 0.0383 |
+| Paired improvement over baseline, validation | +0.1315 (0.0983 to 0.1919) |
+| **Locked holdout** average precision, selected model | **0.1318** (0.1018 to 0.1758), baseline 0.0336 |
+| **Locked holdout** paired improvement / ROC AUC / Brier | +0.0981 (0.0680 to 0.1393) / 0.7619 / 0.0309 (baseline 0.0325) |
+| Holdout reads refused | 2 of 2 (a trial task before the lock, a second look after the final test) |
+| Reproduction of the selected trial | exact: same dataset, split and feature-plan hashes, identical validation predictions, metric differences 0.0 |
+| Leakage ablation, validation AP | leak kept in: 0.9096; leak excluded: 0.1694 ([`scripts/leakage_ablation.py`](scripts/leakage_ablation.py)) |
+| Tests | 87 passing in about 25 s, including a real worker process killed mid-trial (exit 137) and recovered with no duplicate result |
+| Full demo wall time | about 28 s |
 
-Ablations, same scenarios with one safeguard switched off:
+The holdout score is lower than validation. That is expected and reported as-is: four candidates were compared on
+validation (selection bias), and the synthetic data shifts prices from October onward, inside the holdout window.
+The leakage ablation shows why the gate exists: keeping `save_desk_contact_30d` makes a churn model look
+near-perfect on validation while learning nothing usable at prediction time.
 
-| Safeguard removed | With it | Without it |
-|---|---|---|
-| Independent verifier (22 data-fault scenarios) | 0 bad records delivered | 44 bad records delivered across 8 runs |
-| CRM idempotency key (crash right after the export) | 0 duplicate deliveries | 447 duplicate deliveries |
-| Retries with backoff (25 transient-timeout scenarios) | 25 completed | 0 completed |
+## What the demo does
+
+```
+python -m atlas.cli demo
+```
+
+1. Generates the synthetic subscriber dataset with planted traps ([data dictionary](docs/DATA_DICTIONARY.md)).
+2. Ingests it: SHA-256 fingerprint, immutable raw artifact, parser config recorded.
+3. Creates mission contract v1 from a deterministic template (no LLM).
+4. Investigates: full-scope profile, quality checks, Leakage Radar.
+5. Tries to start a run: **blocked** by the critical and high findings.
+6. Records attributed decisions (accept, justify) and derives mission v2: three columns excluded and a new,
+   deduplicated dataset version. The original version is never edited.
+7. Re-investigates v2. Prior justifications carry forward with an audit record.
+8. Starts the run: gate passes, plan validated against budget and allowlist, approved, tasks queued.
+9. A separate worker process runs the split, a prior baseline and four logistic trials, then the evaluation.
+10. Shows that a direct holdout read is refused and recorded.
+11. Locks the selection and evaluates once on the holdout; a second look is refused.
+12. Reproduces the selected trial from its manifest and compares hashes, predictions and metrics.
+
+It ends with a Markdown run report in `reports/`. Then `python -m atlas.cli serve` opens the command center at
+http://127.0.0.1:8000 with the same run.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  REQ[POST /workflow-runs] --> SPEC[Workflow contract\nPydantic schema]
-  SPEC --> PLAN[Planner\ntemplate or Claude]
-  PLAN --> VAL{validate_plan\nallowlist, order,\napproval gates}
-  VAL -- rejected --> AUD[(Audit log)]
-  VAL --> ENG[Durable engine\ncheckpoints, leases,\nretries, dead letters]
-  ENG --> T1[sql_read] --> T2[serviceability API] --> T3[rules engine] --> T4[propensity model\nLightGBM + isotonic] --> T5[verifier\nsource-of-truth checks] --> T6[stage export\nidempotent upsert] --> T7[request approval\ndiff + payload hash]
-  T7 --> HUM{{Human approver\nHMAC-signed decision}}
-  HUM -- denied --> COMP[Compensate:\ndiscard staged rows]
-  HUM -- approved --> T8[commit export\nIdempotency-Key] --> CRM[(CRM)]
-  ENG <--> DB[(SQLite / Postgres\nruns, task_runs, tool_events,\nartifacts, approvals, ledger)]
-  DB --> DASH[Dashboard + /metrics]
+  UI[Command center<br/>static page + SSE] --> API[FastAPI<br/>schemas, errors, SSE replay]
+  CLI[atlas CLI] --> SVC
+  API --> SVC[Atlas service<br/>commands, gates, versioning]
+  SVC --> POL{Gates and plan validator<br/>findings, budget, allowlist,<br/>autonomy mode}
+  POL -- blocked --> EV[(Event outbox)]
+  POL --> Q[Task queue<br/>leases, heartbeats, CAS]
+  Q --> W[Worker process<br/>split, trial, evaluate, final_test]
+  W --> ART[(Content-addressed<br/>artifacts)]
+  W --> DB[(SQLite ledger<br/>runs, tasks, trials, metrics,<br/>findings, decisions)]
+  W --> EV
+  DB --> UI
+  EV --> UI
+  HO[[Protected holdout]] -. only final_test under a lock .-> W
 ```
 
 | Guarantee | How |
 |---|---|
-| No task re-runs after it succeeded | `task_runs` keyed by task name + input hash; resume loads the stored artifact instead of re-executing |
-| No duplicate side effects after a crash | Staging is an upsert on `(run_id, address_id)`; the CRM call carries an idempotency key derived from the run key and payload hash |
-| Nothing leaves without a human | `commit_export` refuses to run without a recorded decision, a valid HMAC signature, and a payload hash that still matches what was approved |
-| Bad tool output can't reach the CRM | The verifier re-checks serviceability against the source-of-truth table, freshness, uniqueness, score range and row bounds, and fails closed |
-| Text can't steer the system | Database records never reach the planner; every plan, from any planner, is validated against the tool allowlist and gate ordering |
-| Failures are bounded and visible | Capped exponential backoff with jitter, dead-letter table, per-run cost/token/time ceilings, compensation on every terminal failure |
-
-Where the LLM is used, and where it isn't: the planner (optional Claude, `ATLAS_PLANNER=claude`) turns a goal into a task list from a fixed catalog. SQL, rules, scoring and checks are deterministic Python, because they don't need judgment and must be reproducible. See [ADR 0002](docs/adr/0002-llm-planner-scope.md).
+| No training on leaked columns | Leakage findings above medium block the run until dispositioned; an accepted exclusion must be applied as a new mission version |
+| Holdout stays unbiased | Separate artifact; `open_holdout` needs a final-test task, a selection lock and an unused lock; every refusal is audited ([ADR 0002](docs/adr/0002-protected-holdout-protocol.md)) |
+| Preprocessing never sees validation rows | Fitted inside each fold as part of the model pipeline; the fitted transformer ships in the model package |
+| A recommendation means something | Paired entity bootstrap against the baseline on identical rows; lower bound must clear the contract ([ADR 0004](docs/adr/0004-evidence-gated-recommendation.md)) |
+| A crash cannot fake or duplicate a result | Artifacts, trial, metrics, events and task state commit in one transaction behind a lease compare-and-set ([ADR 0003](docs/adr/0003-sqlite-ledger-content-addressed-artifacts.md)) |
+| Nothing is edited in place | Datasets, missions, plans and splits are versioned; derived data has lineage edges to its source |
+| Every number has a source | Metrics carry a written definition, scope, sample and positive counts; undefined values are null, not 0 |
+| Only allowlisted code runs | Two adapters with strict parameter schemas; joblib loading limited to model packages produced by ATLAS tasks |
+| Raw data stays local | Settings refuse external raw-data transfer and non-localhost binding; the API never serves row-level artifacts |
 
 ## Quick start
 
 ```bash
+python -m venv .venv && source .venv/bin/activate     # Windows: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
-python -m atlas.cli init        # create DB, seed synthetic data, train the propensity model
-python -m atlas.cli demo        # flagship demo: API fails, worker is killed, resume, deny one, approve one, audit
-python -m pytest                # 23 tests
-python -m eval.run_eval         # 133 scenarios + 3 ablations, about 20 seconds
-python -m atlas.cli serve       # API + dashboard on http://127.0.0.1:8000/dashboard
+python -m atlas.cli demo        # full Phase 0-2 slice, about 30 s on a 2-vCPU machine
+python -m pytest                # 87 tests
+python -m atlas.cli serve       # command center on http://127.0.0.1:8000
 ```
 
-Docker: `cp .env.example .env && docker compose up --build`.
+Step by step instead of the demo:
 
-### The demo, in its own output
+```bash
+atlas generate --out datasets/demo/telecom_churn.csv
+atlas ingest datasets/demo/telecom_churn.csv               # prints the dataset version id
+atlas mission --dataset <dsv_id>                           # prints the mission version id
+atlas investigate <msv_id>
+atlas resolve <finding_id> --status accepted --rationale "post-outcome field"
+atlas apply <msv_id>                                       # new mission version from accepted findings
+atlas investigate <msv_v2_id>
+atlas run <msv_v2_id> --approve --work                     # gated start, out-of-process worker
+atlas lock <run_id> --work                                 # freeze the selection, one holdout evaluation
+atlas reproduce <trial_id>
+atlas report <run_id> --out reports/run.md
+```
 
-```
-== run 1: serviceability API times out twice; worker process is killed right after staging
-worker exit code 137 (137 = killed)
-== a fresh worker resumes from the checkpoint
-tasks: retrieve ok · check_serviceability timeout, timeout, ok · ... · stage worker_lost, ok · request_approval paused
-staged rows 159, distinct 159 (no duplicates after the crash)
-== review: run 1 proposes 159 addresses, run 2 proposes 67
-run 2: denied
-run 1: completed
-CRM deliveries for run 1: 159 | for run 2: 0
-```
+Settings come from environment variables (see [`.env.example`](.env.example) and
+[`config/policy.example.toml`](config/policy.example.toml)); invalid or unsafe values stop startup.
 
 ## API
 
-| Endpoint | Role | Safeguard |
-|---|---|---|
-| `POST /workflow-runs` | operator | Schema validation, plan validation, idempotent submission |
-| `GET /workflow-runs/{id}` | any | Status, task attempts, approval state |
-| `POST /approvals/{id}/decision` | approver | Role check, HMAC-signed decision, final once made |
-| `GET /artifacts/{id}/candidates` | any | Street addresses redacted unless approver |
-| `POST /workflow-runs/{id}/cancel` | operator, approver | Interrupt and compensate |
-| `GET /audit/{id}` | any | Full event history plus signature verification |
-| `GET /metrics`, `GET /dashboard` | any | Completion rate, p50/p95, cost, failure causes, duplicate count |
+| Endpoint | Behavior |
+|---|---|
+| `POST /api/v1/projects`, `GET /api/v1/projects/{id}` | Create a project; read missions, datasets and runs |
+| `POST /api/v1/datasets` | Multipart upload; size, name and format checks; nothing registered on failure |
+| `POST /api/v1/missions`, `GET /api/v1/missions/{id}` | Versioned mission contracts (strict schema) |
+| `POST /api/v1/missions/{id}/investigate` | Profile, quality checks, Leakage Radar |
+| `GET /api/v1/missions/{id}/findings`, `POST /api/v1/findings/{id}/disposition` | Findings and attributed, final dispositions |
+| `POST /api/v1/missions/{id}/versions` | Next mission version from accepted findings |
+| `POST /api/v1/runs` (`Idempotency-Key`), `GET /api/v1/runs/{id}` | Gated start; snapshot with tasks, trials, evaluation |
+| `POST /api/v1/runs/{id}/approve`, `/cancel`, `/selection` | Plan approval, idempotent cancel, selection lock |
+| `GET /api/v1/trials/{id}`, `POST /api/v1/trials/{id}/reproduce` | Trial metrics and manifest; queue a reproduction |
+| `GET /api/v1/projects/{id}/events` | Server-Sent Events; resume with `Last-Event-ID` or `?after=` |
+| `GET /api/v1/artifacts/{id}`, `/content` | Manifest with lineage; content only for aggregate JSON artifacts |
+
+Interactive docs at `/api/docs` while the server runs.
 
 ## Layout
 
 ```
-atlas/spec.py       workflow contract, tool catalog, plan validation
-atlas/planner.py    template planner, Claude planner, compromised-planner test double
-atlas/engine.py     durable executor: checkpoints, leases, retries, approvals, compensation
-atlas/tools.py      adapters: SQL, serviceability API, rules, model, verifier, staging, CRM
-atlas/faults.py     every injectable failure
-atlas/model.py      LightGBM propensity model, temporal split, isotonic calibration
-atlas/api.py        FastAPI with role-based access
-eval/run_eval.py    133-scenario harness and ablations
-docs/               architecture decisions, evaluation report
+atlas/contracts/          typed schemas: mission, findings, metrics, events (extra keys forbidden)
+atlas/metadata/           SQLite store and numbered migrations
+atlas/coordinator/        run/task state machines, plan builder and validator, leased task queue, event outbox
+atlas/data_engine/        synthetic generator, ingestion, profiler, quality checks, Leakage Radar, splits
+atlas/feature_engine/     declarative feature plans compiled into fold-safe pipelines
+atlas/experiment_engine/  allowlisted adapters, task handlers, worker loop
+atlas/evaluation/         metric definitions, entity bootstrap, comparison, protected holdout
+atlas/evidence/           content-addressed artifacts, reproducibility, run report
+atlas/service.py          the command layer the CLI and API share
+apps/api/                 FastAPI app      apps/worker/  worker process      apps/web/  command center
+config/                   mission template, policy defaults      docs/  spec, ADRs, data dictionary, benchmarks
+tests/                    unit, invariants, integration, security
 ```
 
-## Questions this project answers
+## Roadmap
 
-- **Why an LLM planner for only part of the work?** Planning a goal into steps benefits from language understanding. Joining tables, applying eligibility rules and scoring don't, and they must give the same answer every time.
-- **What prevents duplicate side effects after an interrupted workflow?** Checkpointed task results, an upsert for staging, and an idempotency key on the external call. The ablation shows what happens without the key: 447 duplicate deliveries in 4 runs.
-- **How do you know the verifier matters?** Turn it off: 44 unserviceable or stale addresses reach the CRM across 8 runs.
+| Phase | Scope | Status |
+|---|---|---|
+| 0 Foundations | Settings, contracts, metadata, artifacts, state machines, events, CI | **done** |
+| 1 Data investigation | Ingestion, profiler, quality checks, synthetic generator, Leakage Radar | **done** (command center shows findings; a full Data Observatory UI is planned) |
+| 2 First ML vertical slice | Splits, baseline, logistic, metrics, packages, manifests, reproduction | **done**, plus the Phase 5 locked holdout protocol |
+| 3 Mission control | Guided contract wizard, React shell, pause/resume | partly: leases, cancel, crash recovery and SSE replay are in; wizard and React shell planned |
+| 4 Agent council | Typed LLM proposals through the plan validator, fake provider | planned |
+| 5 Experiment lab | Tree models, bounded search, Model Arena | planned |
+| 6 to 8 | Registry, local deployment, monitoring, flagship UI | planned |
 
 ## Limitations
 
-Synthetic data and simulated external systems (with the same failure contracts as real ones). The evaluation uses the deterministic planner; the Claude planner is implemented and unit-tested with a stubbed client. Run times are single-machine SQLite numbers. The propensity model (ROC AUC 0.72 on a temporal holdout, well calibrated) only slightly beats a strong heuristic at the top decile; the project's subject is orchestration.
+- Synthetic data only. Nothing here measures real retention or the effect of any intervention; a churn score ranks
+  risk and makes no causal claim.
+- Binary classification only, two model families. No operating threshold is chosen yet (that needs the
+  Explainability phase), so results are ranking metrics.
+- Raw datetime columns are dropped from features rather than converted into prediction-time-safe derived features.
+- Single local user, no authentication; the server refuses to bind beyond localhost for that reason.
+- Joblib model packages are trusted only because ATLAS produced them; hash checks detect tampering but are not a
+  sandbox.
+- Timings are from one 2-vCPU machine with SQLite and say nothing about scale.

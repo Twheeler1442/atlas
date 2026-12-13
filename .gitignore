@@ -1,6 +1,14 @@
 __pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.env
+.atlas/
+.pytest_cache/
+.ruff_cache/
 *.db
 *.db-wal
 *.db-shm
-.venv/
-.env
+datasets/demo/*.csv
+datasets/demo/*.parquet
+reports/

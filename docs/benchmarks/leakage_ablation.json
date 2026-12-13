@@ -1,0 +1,54 @@
+{
+  "dataset": {
+    "generator": "telecom_churn/1.0.0",
+    "seed": 7,
+    "rows": 35968
+  },
+  "scope": "validation window only; holdouts untouched",
+  "results": [
+    {
+      "mode": "clean",
+      "excluded_features": [
+        "termination_date",
+        "save_desk_contact_30d",
+        "record_id"
+      ],
+      "best_trial": {
+        "adapter": "logistic",
+        "params": {
+          "C": 0.01,
+          "class_weight": null,
+          "max_iter": 2000
+        }
+      },
+      "validation_average_precision": {
+        "ci_high": 0.23170135964391492,
+        "ci_low": 0.13579838151996124,
+        "value": 0.1693647397560654
+      },
+      "validation_roc_auc": 0.7773045947042123,
+      "baseline_average_precision": 0.03812071559939809
+    },
+    {
+      "mode": "leaky",
+      "excluded_features": [
+        "record_id"
+      ],
+      "best_trial": {
+        "adapter": "logistic",
+        "params": {
+          "C": 0.1,
+          "class_weight": null,
+          "max_iter": 2000
+        }
+      },
+      "validation_average_precision": {
+        "ci_high": 0.943258851703664,
+        "ci_low": 0.8731232264074902,
+        "value": 0.9096269553166698
+      },
+      "validation_roc_auc": 0.9766529133541311,
+      "baseline_average_precision": 0.03812071559939809
+    }
+  ]
+}

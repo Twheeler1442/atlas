@@ -1,0 +1,19 @@
+# ATLAS policy defaults (Phases 0-2). Settings are read from environment variables; this file documents them.
+# ATLAS_ENV=local                      local | test | ci
+# ATLAS_DATA_ROOT=.atlas/data
+# ATLAS_ARTIFACT_ROOT=.atlas/artifacts
+# ATLAS_DB_PATH=.atlas/atlas.db
+# ATLAS_MAX_UPLOAD_MB=200
+# ATLAS_MAX_ROWS=5000000
+# ATLAS_MAX_COLUMNS=2000
+# ATLAS_MAX_WORKERS=1
+# ATLAS_MAX_TRIALS=20                  hard ceiling; a mission budget cannot exceed it
+# ATLAS_LEASE_SECONDS=60               worker lease; a silent worker loses its task after this
+# ATLAS_LLM_PROVIDER=none              none | fake (no provider ships before Phase 4)
+# ATLAS_ALLOW_EXTERNAL_RAW_DATA=false  true is rejected at startup in this release
+# ATLAS_HOST=127.0.0.1                 only localhost is accepted (no authentication yet)
+# ATLAS_PORT=8000
+
+[allowed_model_adapters]
+prior_baseline = "1.0.0"
+logistic = "1.0.0"

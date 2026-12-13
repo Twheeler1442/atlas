@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ATLAS Command Center</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='none' stroke='%2345D7F5' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="strip" aria-label="Mission context">
+    <div class="brand"><span class="mark" aria-hidden="true"></span>ATLAS</div>
+    <label class="ctl">Project <select id="project"></select></label>
+    <label class="ctl">Run <select id="run"></select></label>
+    <div class="meta" id="mission">mission: not loaded</div>
+    <div class="chip" id="mode" title="Autonomy mode">mode</div>
+    <div class="meta mono" id="fingerprint" title="Dataset SHA-256">dataset: none</div>
+    <div class="badge" id="state">no run</div>
+    <div class="stream" id="stream" role="status"><span class="dot"></span><span class="label">connecting</span></div>
+  </header>
+
+  <main class="grid">
+    <aside class="panel left" aria-labelledby="radar-h">
+      <h2 id="radar-h">Leakage Radar and data findings</h2>
+      <p class="sub" id="findings-scope"></p>
+      <ul class="findings" id="findings"><li class="empty">No mission selected.</li></ul>
+    </aside>
+
+    <section class="center">
+      <div class="kpis" id="kpis" aria-label="Key measurements"></div>
+
+      <section class="panel" aria-labelledby="pipe-h">
+        <div class="panel-head">
+          <h2 id="pipe-h">Pipeline</h2>
+          <span class="sub">Nodes are real tasks; colors are stored task states.</span>
+        </div>
+        <div class="graph-wrap"><svg id="graph" role="img" aria-label="Task graph"></svg></div>
+        <div class="legend">
+          <span><i class="s-succeeded"></i>succeeded</span><span><i class="s-running"></i>running</span>
+          <span><i class="s-queued"></i>queued</span><span><i class="s-failed"></i>failed</span>
+          <span><i class="s-skipped"></i>skipped or canceled</span>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="arena-h">
+        <div class="panel-head">
+          <h2 id="arena-h">Model comparison <span class="scope">validation window</span></h2>
+          <span class="sub" id="arena-sub"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="board" id="board">
+            <thead><tr>
+              <th>Trial</th><th>Model</th><th>Params</th><th id="primary-h">Primary (95% CI)</th>
+              <th>ROC AUC</th><th>Brier</th><th>Paired gain vs baseline</th><th>CV mean (sd)</th><th>Status</th>
+            </tr></thead>
+            <tbody><tr><td colspan="9" class="empty">No evaluation recorded.</td></tr></tbody>
+          </table>
+        </div>
+        <p class="reasons" id="reasons"></p>
+      </section>
+
+      <section class="panel holdout" id="holdout" aria-labelledby="holdout-h">
+        <h2 id="holdout-h">Locked holdout</h2>
+        <div id="holdout-body" class="sub">Sealed.</div>
+      </section>
+    </section>
+
+    <aside class="panel right" aria-labelledby="insp-h">
+      <h2 id="insp-h">Inspector</h2>
+      <div id="inspector" class="inspector"><p class="sub">Select a task, trial or finding.</p></div>
+    </aside>
+  </main>
+
+  <footer class="console" aria-labelledby="console-h">
+    <div class="panel-head">
+      <h2 id="console-h">Event stream</h2>
+      <label class="ctl small"><input type="checkbox" id="run-only" checked> this run only</label>
+    </div>
+    <ol id="events" class="events"></ol>
+  </footer>
+  <script src="/static/app.js" type="module"></script>
+</body>
+</html>
