@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from atlas.config import load_settings
 from atlas.contracts import Disposition, FindingStatus
 from atlas.data_engine.synthetic import DATA_DICTIONARY, SyntheticConfig, generate
 from atlas.evidence.report import run_report
@@ -23,6 +24,20 @@ def _print(obj: Any) -> None:
     print(json.dumps(obj, indent=2, default=str))
 
 
+def _worker_env(root: Path, environ: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for the worker process. It runs from the repository root, so every storage path is passed as an
+    absolute path resolved from the caller's directory; otherwise a worker started from anywhere else would open an
+    empty ledger, find no tasks and exit as if the run had finished."""
+    base = dict(os.environ if environ is None else environ)
+    settings = load_settings(base)
+    env = {**base, "PYTHONPATH": str(root) + os.pathsep + base.get("PYTHONPATH", "")}
+    env["ATLAS_DATA_ROOT"] = str(Path(settings.data_root).resolve())
+    env["ATLAS_ARTIFACT_ROOT"] = str(Path(settings.artifact_root).resolve())
+    env["ATLAS_DB_PATH"] = str(Path(settings.db_path).resolve())
+    env.setdefault("ATLAS_LOG_LEVEL", "WARNING")
+    return env
+
+
 def _worker(run_id: str | None, inline: bool) -> None:
     if inline:
         from atlas.experiment_engine.worker import Worker
@@ -33,9 +48,7 @@ def _worker(run_id: str | None, inline: bool) -> None:
     if run_id:
         cmd += ["--run", run_id]
     root = Path(__file__).resolve().parent.parent
-    env = {**os.environ, "PYTHONPATH": str(root) + os.pathsep + os.environ.get("PYTHONPATH", "")}
-    env.setdefault("ATLAS_LOG_LEVEL", "WARNING")
-    proc = subprocess.run(cmd, cwd=root, env=env)
+    proc = subprocess.run(cmd, cwd=root, env=_worker_env(root))
     if proc.returncode != 0:
         print(f"worker process exited with {proc.returncode}")
 

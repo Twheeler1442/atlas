@@ -30,7 +30,7 @@ scikit-learn 1.10.0. Same code and seed give the same numbers. Intervals are 95%
 | Holdout reads refused | 2 of 2 (a trial task before the lock, a second look after the final test) |
 | Reproduction of the selected trial | exact: same dataset, split and feature-plan hashes, identical validation predictions, metric differences 0.0 |
 | Leakage ablation, validation AP | leak kept in: 0.9096; leak excluded: 0.1694 ([`scripts/leakage_ablation.py`](scripts/leakage_ablation.py)) |
-| Tests | 87 passing in about 25 s, including a real worker process killed mid-trial (exit 137) and recovered with no duplicate result |
+| Tests | 89 passing in about 25 s, including a real worker process killed mid-trial (exit 137) and recovered with no duplicate result |
 | Full demo wall time | about 28 s |
 
 The holdout score is lower than validation. That is expected and reported as-is: four candidates were compared on
@@ -58,7 +58,8 @@ python -m atlas.cli demo
 11. Locks the selection and evaluates once on the holdout; a second look is refused.
 12. Reproduces the selected trial from its manifest and compares hashes, predictions and metrics.
 
-It ends with a Markdown run report in `reports/`. Then `python -m atlas.cli serve` opens the command center at
+It ends with a Markdown run report in `reports/`. The demo works from any directory: the worker process is
+handed the caller's absolute storage paths, so it always opens the same ledger as the command that started it. Then `python -m atlas.cli serve` opens the command center at
 http://127.0.0.1:8000 with the same run.
 
 ## Architecture
@@ -98,7 +99,7 @@ flowchart LR
 python -m venv .venv && source .venv/bin/activate     # Windows: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 python -m atlas.cli demo        # full Phase 0-2 slice, about 30 s on a 2-vCPU machine
-python -m pytest                # 87 tests
+python -m pytest                # 89 tests
 python -m atlas.cli serve       # command center on http://127.0.0.1:8000
 ```
 
