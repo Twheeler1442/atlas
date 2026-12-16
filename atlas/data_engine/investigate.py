@@ -383,7 +383,40 @@ def leakage_findings(
     return out
 
 
+def split_findings(df: pd.DataFrame, mission: MissionContract, ctx: dict) -> list[Finding]:
+    """Fail early, with a repair message, when the chosen split cannot be built from this data."""
+    try:
+        assign_roles(df, mission)
+        return []
+    except SplitError as exc:
+        repair = (
+            f"choose a date column with more distinct dates than {mission.prediction_timestamp}, or switch to a "
+            "group split (each ID on one side) or a stratified random split"
+            if mission.validation.strategy == SplitStrategy.TEMPORAL
+            else "check that the target has both outcomes in enough rows and that the ID column has enough distinct values"
+        )
+        return [
+            _finding(
+                ctx,
+                agent_role="data_investigator",
+                check="split_infeasible",
+                severity=Severity.CRITICAL,
+                summary=f"the {mission.validation.strategy.value} split cannot be built: {exc}; {repair}",
+                evidence={"error": str(exc), "strategy": mission.validation.strategy.value, "repair": repair},
+                affected_columns=[mission.prediction_timestamp]
+                if mission.validation.strategy == SplitStrategy.TEMPORAL
+                else [],
+                proposed_action=ProposedAction(kind=ActionKind.REVIEW),
+                scope="full",
+            )
+        ]
+
+
 def investigate(
     df: pd.DataFrame, profile: dict[str, Any], mission: MissionContract, ctx: dict
 ) -> list[Finding]:
-    return quality_findings(df, profile, mission, ctx) + leakage_findings(df, profile, mission, ctx)
+    return (
+        split_findings(df, mission, ctx)
+        + quality_findings(df, profile, mission, ctx)
+        + leakage_findings(df, profile, mission, ctx)
+    )

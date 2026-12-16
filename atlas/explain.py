@@ -80,6 +80,13 @@ _TEXT: dict[str, dict[str, str]] = {
         "joined twice. The model can't tell which to believe.",
         "recommend": "Review the source. Justify if both rows are real (two accounts, say).",
     },
+    "split_infeasible": {
+        "what": "ATLAS can't divide this data into training, validation and final-test rows the way the mission asks.",
+        "why": "Without separate rows to test on, any score would be measured on data the model already learned from, "
+        "so it would tell you nothing about new data. Training is blocked rather than allowed to fail halfway.",
+        "recommend": "Pick a date column with more distinct dates, or switch the split to group (by ID) or stratified "
+        "random. The evidence says exactly what was missing.",
+    },
     "constant_column": {
         "what": "{col} has the same value in every row.",
         "why": "A column that never changes can't help tell rows apart.",

@@ -274,3 +274,16 @@ def build_split(df: pd.DataFrame, mission: MissionContract, dataset_hash: str) -
     }
     holdout = {"holdout": np.flatnonzero(roles == HOLDOUT).tolist()}
     return {"manifest": manifest, "indices": indices, "holdout": holdout, "roles": roles}
+
+
+ROLE_LABELS = {TRAIN: "train", VALIDATION: "validation", HOLDOUT: "final test", EXCLUDED: "excluded"}
+
+
+def role_array(df: pd.DataFrame, mission: MissionContract) -> np.ndarray | None:
+    """Each row's role under this mission's split, or None when the split cannot be built.
+    Deterministic from the data and the contract, so it is known before any run exists."""
+    try:
+        roles, _ = assign_roles(df, mission)
+    except SplitError:
+        return None
+    return roles

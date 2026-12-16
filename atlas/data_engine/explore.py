@@ -33,14 +33,50 @@ def rows(
     desc: bool = False,
     q: str | None = None,
     column: str | None = None,
+    roles: np.ndarray | None = None,
+    masked_roles: tuple[int, ...] = (),
+    target: str | None = None,
+    filter_column: str | None = None,
+    filter_value: str | None = None,
+    filter_min: float | None = None,
+    filter_max: float | None = None,
+    filter_max_inclusive: bool = True,
+    role: str | None = None,
 ) -> dict[str, Any]:
+    """Masked outcomes are replaced before searching or sorting, so neither can reveal them."""
+    from atlas.data_engine.splits import ROLE_LABELS
+
     view = df
+    role_col = None
+    if roles is not None:
+        role_col = pd.Series([ROLE_LABELS[int(r)] for r in roles], index=df.index)
+        if target in df.columns and masked_roles:
+            hide = np.isin(roles, masked_roles)
+            if hide.any():
+                view = df.copy()
+                view[target] = view[target].astype(object).where(~hide, "(sealed)")
+    if role and role_col is not None:
+        view = view[(role_col == role).to_numpy()]
+    if filter_column in df.columns:
+        s = view[filter_column]
+        if filter_value == "(missing)":
+            keep = s.isna()
+        elif filter_value is not None:
+            keep = s.astype(str) == filter_value
+        else:
+            num = pd.to_numeric(s, errors="coerce")
+            keep = pd.Series(True, index=s.index)
+            if filter_min is not None:
+                keep &= num >= filter_min
+            if filter_max is not None:
+                keep &= (num <= filter_max) if filter_max_inclusive else (num < filter_max)
+        view = view[keep.to_numpy()]
     if q:
         needle = q.lower()
         cols = [column] if column in df.columns else list(df.columns)
-        mask = np.zeros(len(df), dtype=bool)
+        mask = np.zeros(len(view), dtype=bool)
         for c in cols:
-            mask |= df[c].astype(str).str.lower().str.contains(needle, regex=False, na=False).to_numpy()
+            mask |= view[c].astype(str).str.lower().str.contains(needle, regex=False, na=False).to_numpy()
         view = view[mask]
     if sort in df.columns:
         view = view.sort_values(sort, ascending=not desc, kind="mergesort", na_position="last")
@@ -53,19 +89,29 @@ def rows(
         "limit": limit,
         "columns": [str(c) for c in df.columns],
         "row_numbers": [int(i) for i in page.index],
+        "roles": [role_col[i] for i in page.index] if role_col is not None else None,
         "rows": _records(page),
     }
 
 
-def _rate(y: pd.Series | None, mask: np.ndarray) -> float | None:
+def _rate(y: pd.Series | None, mask: np.ndarray) -> dict[str, Any]:
     if y is None:
-        return None
+        return {"rate": None, "labelled": 0, "positives": 0}
     sel = y[mask].dropna()
-    return float(sel.mean()) if len(sel) else None
+    return {
+        "rate": float(sel.mean()) if len(sel) else None,
+        "labelled": int(len(sel)),
+        "positives": int(sel.sum()) if len(sel) else 0,
+    }
 
 
-def column_summaries(df: pd.DataFrame, mission: MissionContract | None = None) -> dict[str, Any]:
+def column_summaries(
+    df: pd.DataFrame, mission: MissionContract | None = None, train_mask: np.ndarray | None = None
+) -> dict[str, Any]:
+    """Row counts use every row; outcome rates use training rows only when train_mask is given."""
     y = labels(df, mission).astype("Float64") if mission and mission.target in df.columns else None
+    if y is not None and train_mask is not None:
+        y = y.where(train_mask)
     base = float(y.dropna().mean()) if y is not None and y.notna().any() else None
     roles = {}
     if mission:
@@ -74,9 +120,17 @@ def column_summaries(df: pd.DataFrame, mission: MissionContract | None = None) -
     out = []
     for name in df.columns:
         s = df[name]
-        lt = infer_logical_type(s, name)
+        yy = y
+        if mission and name == mission.target and train_mask is not None:
+            # the outcome column's own counts would reveal validation and final-test labels
+            s = s[train_mask].reset_index(drop=True)
+            yy = y[train_mask].reset_index(drop=True)
+        lt = infer_logical_type(df[name], name)
         non_null = s.dropna()
         col: dict[str, Any] = {
+            "scope": "training rows only"
+            if mission and name == mission.target and train_mask is not None
+            else "all rows",
             "name": str(name),
             "type": lt.value,
             "role": roles.get(name, "feature"),
@@ -99,14 +153,30 @@ def column_summaries(df: pd.DataFrame, mission: MissionContract | None = None) -
             if x.nunique() <= 12:
                 for v in sorted(x.unique()):
                     m = ok & (values == v)
-                    bars.append({"label": f"{v:g}", "count": int(m.sum()), "rate": _rate(y, m)})
+                    bars.append(
+                        {
+                            "label": f"{v:g}",
+                            "count": int(m.sum()),
+                            "min": float(v),
+                            "max": float(v),
+                            "max_inclusive": True,
+                            **_rate(yy, m),
+                        }
+                    )
             else:
                 edges = np.unique(np.quantile(values[ok], np.linspace(0, 1, 11)))
                 for i in range(len(edges) - 1):
                     lo, hi = edges[i], edges[i + 1]
                     m = ok & (values >= lo) & ((values < hi) if i < len(edges) - 2 else (values <= hi))
                     bars.append(
-                        {"label": f"{lo:.3g} to {hi:.3g}", "count": int(m.sum()), "rate": _rate(y, m)}
+                        {
+                            "label": f"{lo:.3g} to {hi:.3g}",
+                            "count": int(m.sum()),
+                            "min": float(lo),
+                            "max": float(hi),
+                            "max_inclusive": i == len(edges) - 2,
+                            **_rate(yy, m),
+                        }
                     )
             col["bins"] = "deciles" if x.nunique() > 12 else "values"
         elif lt == LogicalType.DATETIME:
@@ -118,21 +188,29 @@ def column_summaries(df: pd.DataFrame, mission: MissionContract | None = None) -
             months = d.dt.to_period("M")
             for p in sorted(months.dropna().unique())[-24:]:
                 m = (months == p).to_numpy()
-                bars.append({"label": str(p), "count": int(m.sum()), "rate": _rate(y, m)})
+                bars.append({"label": str(p), "count": int(m.sum()), **_rate(yy, m)})
             col["bins"] = "months"
         else:
             vc = non_null.astype(str).value_counts()
             str_vals = s.astype(str).where(s.notna())
             for v, n in vc.head(12).items():
                 m = (str_vals == v).to_numpy()
-                bars.append({"label": v, "count": int(n), "rate": _rate(y, m)})
+                bars.append({"label": v, "count": int(n), **_rate(yy, m)})
             if len(vc) > 12:
                 rest = int(vc.iloc[12:].sum())
-                bars.append({"label": f"{len(vc) - 12} other values", "count": rest, "rate": None})
+                bars.append(
+                    {
+                        "label": f"{len(vc) - 12} other values",
+                        "count": rest,
+                        "rate": None,
+                        "labelled": 0,
+                        "positives": 0,
+                    }
+                )
             col["bins"] = "top values"
         if col["missing"]:
             m = s.isna().to_numpy()
-            bars.append({"label": "(missing)", "count": col["missing"], "rate": _rate(y, m)})
+            bars.append({"label": "(missing)", "count": col["missing"], **_rate(yy, m)})
         col["bars"] = bars
         out.append(col)
     return {
@@ -141,4 +219,7 @@ def column_summaries(df: pd.DataFrame, mission: MissionContract | None = None) -
         "target": mission.target if mission else None,
         "positive_label": mission.positive_label if mission else None,
         "base_rate": base,
+        "rate_scope": "training rows only" if train_mask is not None else "all labelled rows",
+        "training_rows": int(train_mask.sum()) if train_mask is not None else None,
+        "training_positives": int((y == 1).sum()) if y is not None else None,
     }

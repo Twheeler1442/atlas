@@ -86,6 +86,56 @@ def suggest(df: pd.DataFrame) -> Suggestions:
     return out
 
 
+def explain_suggestions(df: pd.DataFrame) -> dict[str, Any]:
+    """Suggested target, ID and date columns, each with the clues that suggested it, plus a positive-label guess."""
+    sug = suggest(df)
+    n = len(df)
+    outcome = re.compile(
+        r"churn|cancel|target|label|outcome|default|fraud|convert|respon|attrit|survived|left|closed|won|lost"
+    )
+
+    def why_target(c: str) -> str:
+        vals = ", ".join(map(str, df[c].dropna().unique()[:2]))
+        bits = [f"exactly two values ({vals})"]
+        if outcome.search(c.lower()):
+            bits.append("the name sounds like an outcome")
+        if list(df.columns).index(c) == len(df.columns) - 1:
+            bits.append("it is the last column, where outcomes usually sit")
+        return "; ".join(bits)
+
+    def why_id(c: str) -> str:
+        k = df[c].nunique()
+        per = n / max(k, 1)
+        bits = []
+        if c.lower().endswith(("_id", "id", "_key")):
+            bits.append("the name ends like an ID")
+        bits.append(
+            f"{k:,} distinct values"
+            + (f", about {per:.1f} rows each" if per >= 1.5 else ", nearly one per row")
+        )
+        return "; ".join(bits)
+
+    def why_date(c: str) -> str:
+        d = parse_datetime(df[c])
+        return f"parses as dates; {d.dt.normalize().nunique():,} distinct dates from {d.min():%Y-%m-%d} to {d.max():%Y-%m-%d}"
+
+    out: dict[str, Any] = {
+        "target": [{"column": c, "why": why_target(c)} for c in sug.target[:4]],
+        "id": [{"column": c, "why": why_id(c)} for c in sug.entity[:4]],
+        "date": [{"column": c, "why": why_date(c)} for c in sug.date[:4]],
+    }
+    out["positive_label"] = None
+    out["target_values"] = []
+    if sug.target:
+        t = df[sug.target[0]]
+        out["target_values"] = [str(v) for v in t.dropna().unique()[:2]]
+        try:
+            out["positive_label"] = str(resolve_positive_label(t, None))
+        except CommandRejected:
+            out["positive_label"] = None
+    return out
+
+
 def column_table(df: pd.DataFrame) -> list[str]:
     rows = [f"  {'column':<28} {'type':<10} {'distinct':>8}  example"]
     for name in df.columns:
@@ -340,19 +390,19 @@ def print_started(out: dict[str, Any], project: str) -> None:
             )
         print("     info findings are notes; they don't block anything.")
         step += 1
-        print(f"  {step}. atlas apply {mv['id']}          # new mission version with the accepted fixes")
-        print("     atlas investigate <new mission id>")
+        print(f"  {step}. atlas apply {mv['id']}          # new version with your fixes, checked again")
         step += 1
-        target_mv = "<new mission id>"
+        target_mv = "latest"
     else:
         target_mv = mv["id"]
     print(f"  {step}. atlas run {target_mv} --approve --work    # trains the models you picked")
-    print("     atlas compare <run id>                     # which model won, and is it really better")
-    print("     atlas weights <run id>                     # what each model relies on")
+    print("     atlas compare latest                       # which model won, and is it really better")
+    print("     atlas weights latest                       # what each model relies on")
     print(
-        f"  {step + 1}. atlas lock <run id> --work                 # lock your pick, score the sealed holdout once"
+        f"  {step + 1}. atlas lock latest --work                   # lock ATLAS's pick, score the sealed holdout once"
     )
-    print(f"  {step + 2}. atlas report <run id> --out reports/{c['mission_id']}.md")
+    print(f"  {step + 2}. atlas report latest --out reports/{c['mission_id']}.md")
+    print("  (`latest` = the newest mission version or run; every command also takes a full id)")
     print(f"\nSee it all in the browser: atlas serve, then open project {project!r}.")
 
 

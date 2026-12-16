@@ -73,9 +73,22 @@ def index() -> FileResponse:
 
 @app.get("/api/v1/health")
 def health() -> dict[str, Any]:
+    import os
+
     a = atlas()
     a.db.one("SELECT 1")
-    return {"status": "healthy", "version": app.version, "llm_provider": a.settings.llm_provider}
+    in_codespace = os.environ.get("CODESPACES") == "true"
+    return {
+        "status": "healthy",
+        "version": app.version,
+        "llm_provider": a.settings.llm_provider,
+        "location": "codespace" if in_codespace else "local",
+        "location_label": "GitHub Codespace (runs in GitHub's cloud, in your account)"
+        if in_codespace
+        else "This computer",
+        "storage": str(Path(a.settings.data_root).resolve().parent),
+        "show_rows": a.settings.show_rows,
+    }
 
 
 # ---------------------------------------------------------------- projects and data
@@ -204,6 +217,85 @@ def apply_findings(mission_version_id: str, body: ActorIn) -> dict[str, Any]:
     return mv
 
 
+# ---------------------------------------------------------------- guided analysis (browser first run)
+
+
+@app.post("/api/v1/analyses/upload", status_code=201)
+async def analysis_upload(file: UploadFile = File(...)) -> dict[str, Any]:
+    from atlas import analysis
+
+    data = await file.read()
+    return analysis.start_upload(atlas(), file.filename or "", data)
+
+
+@app.post("/api/v1/analyses/sample", status_code=201)
+def analysis_sample() -> dict[str, Any]:
+    from atlas import analysis
+
+    return analysis.start_sample(atlas())
+
+
+@app.get("/api/v1/datasets/{dataset_version_id}/preview")
+def dataset_preview(dataset_version_id: str) -> dict[str, Any]:
+    from atlas import analysis
+
+    return analysis.preview(atlas(), dataset_version_id)
+
+
+class AnalysisIn(BaseModel):
+    dataset_version_id: str
+    target: str
+    id: str
+    date: str
+    positive_label: str | None = None
+    horizon_days: int = 30
+    split: str = "temporal"
+    metric: str = "average_precision"
+    models: list[str] | None = None
+    exclude: list[str] | None = None
+    date_features: bool = True
+    name: str | None = None
+    actor: str = "user:command-center"
+
+
+@app.post("/api/v1/analyses", status_code=201)
+def create_analysis(body: AnalysisIn) -> dict[str, Any]:
+    from atlas import analysis
+
+    return analysis.create_analysis(atlas(), body.model_dump(), actor=body.actor)
+
+
+@app.post("/api/v1/projects/{project_id}/archive")
+def archive_project(project_id: str) -> dict[str, Any]:
+    from atlas import analysis
+
+    return analysis.discard(atlas(), project_id)
+
+
+@app.get("/api/v1/missions/{mission_version_id}/changes")
+def mission_changes(mission_version_id: str) -> dict[str, Any]:
+    from atlas import analysis
+
+    return analysis.version_changes(atlas(), mission_version_id)
+
+
+@app.get("/api/v1/trials/{trial_id}/capacity")
+def trial_capacity(trial_id: str) -> dict[str, Any]:
+    from atlas import analysis
+
+    return analysis.capacity(atlas(), trial_id)
+
+
+@app.get("/api/v1/runs/{run_id}/export")
+def run_export(run_id: str) -> JSONResponse:
+    from atlas import analysis
+
+    return JSONResponse(
+        analysis.export(atlas(), run_id),
+        headers={"Content-Disposition": f'attachment; filename="atlas_{run_id}.json"'},
+    )
+
+
 # ---------------------------------------------------------------- explore, models and variables
 
 
@@ -222,13 +314,48 @@ def dataset_rows(
     desc: bool = False,
     q: str | None = None,
     column: str | None = None,
+    mission_version_id: str | None = None,
+    filter_column: str | None = None,
+    filter_value: str | None = None,
+    filter_min: float | None = None,
+    filter_max: float | None = None,
+    filter_max_inclusive: bool = True,
+    role: str | None = None,
 ) -> dict[str, Any]:
+    """Rows of a dataset version. With a mission version, each row carries its split role and outcomes in
+    validation and final-test rows stay sealed until they have been used."""
     from atlas.data_engine.explore import rows
 
-    if not atlas().settings.show_rows:
+    a = atlas()
+    if not a.settings.show_rows:
         raise HTTPException(status_code=403, detail="row viewing is turned off (ATLAS_SHOW_ROWS=false)")
+    roles, sealed, target = None, (), None
+    if mission_version_id:
+        c = a.contract(mission_version_id)
+        if c.dataset_version_id != dataset_version_id:
+            raise CommandRejected("that mission version uses a different dataset version")
+        roles, sealed, target = (
+            a.split_roles(mission_version_id),
+            a.sealed_roles(mission_version_id),
+            c.target,
+        )
     return rows(
-        _frame(dataset_version_id), offset=offset, limit=limit, sort=sort, desc=desc, q=q, column=column
+        _frame(dataset_version_id),
+        offset=offset,
+        limit=limit,
+        sort=sort,
+        desc=desc,
+        q=q,
+        column=column,
+        roles=roles,
+        masked_roles=sealed if roles is not None else (),
+        target=target,
+        filter_column=filter_column,
+        filter_value=filter_value,
+        filter_min=filter_min,
+        filter_max=filter_max,
+        filter_max_inclusive=filter_max_inclusive,
+        role=role,
     )
 
 
@@ -236,13 +363,25 @@ def dataset_rows(
 def _columns(dataset_version_id: str, mission_version_id: str | None) -> dict[str, Any]:
     from atlas.data_engine.explore import column_summaries
 
-    mission = atlas().contract(mission_version_id) if mission_version_id else None
-    return column_summaries(_frame(dataset_version_id), mission)
+    a = atlas()
+    mission = a.contract(mission_version_id) if mission_version_id else None
+    mask = a.train_mask(mission_version_id) if mission_version_id else None
+    return column_summaries(_frame(dataset_version_id), mission, train_mask=mask)
 
 
 @app.get("/api/v1/datasets/{dataset_version_id}/columns")
 def dataset_columns(dataset_version_id: str, mission_version_id: str | None = None) -> dict[str, Any]:
     return _columns(dataset_version_id, mission_version_id)
+
+
+@app.get("/api/v1/missions/{mission_version_id}/readiness")
+def readiness(mission_version_id: str) -> dict[str, Any]:
+    return atlas().readiness(mission_version_id)
+
+
+@app.get("/api/v1/missions/{mission_version_id}/split")
+def split_preview(mission_version_id: str) -> dict[str, Any]:
+    return atlas().split_preview(mission_version_id)
 
 
 @app.get("/api/v1/missions/{mission_version_id}/advice")
@@ -302,6 +441,14 @@ class TrainIn(BaseModel):
 
 @app.post("/api/v1/missions/{mission_version_id}/train", status_code=201)
 def train(mission_version_id: str, body: TrainIn) -> dict[str, Any]:
+    ready = atlas().readiness(mission_version_id)
+    if not ready["ready_to_train"]:
+        reasons = ready["reasons"] or (
+            [f"run {ready['active_run']['id']} is still {ready['active_run']['state']}"]
+            if ready["active_run"]
+            else []
+        )
+        raise CommandRejected(reasons or ["not ready to train"])
     out = atlas().start_run(mission_version_id, actor=body.actor, approve_plan=True)
     run = out["run"]
     if run["state"] == "blocked" or out.get("blocked_reasons"):
@@ -389,7 +536,11 @@ def lock(run_id: str, body: LockIn) -> dict[str, Any]:
 @app.get("/api/v1/runs/{run_id}/report", response_class=StreamingResponse)
 def report(run_id: str) -> StreamingResponse:
     text = run_report(atlas(), run_id)
-    return StreamingResponse(iter([text]), media_type="text/markdown")
+    return StreamingResponse(
+        iter([text]),
+        media_type="text/markdown",
+        headers={"Content-Disposition": f'attachment; filename="atlas_report_{run_id}.md"'},
+    )
 
 
 @app.get("/api/v1/trials/{trial_id}")
@@ -408,7 +559,12 @@ def trial(trial_id: str) -> dict[str, Any]:
 @app.post("/api/v1/trials/{trial_id}/reproduce", status_code=202)
 def reproduce(trial_id: str, body: ActorIn) -> dict[str, Any]:
     run_id = atlas().reproduce(trial_id, actor=body.actor)
-    return {"run_id": run_id, "note": "queued; a worker process executes it"}
+    started = _spawn_worker(run_id)
+    return {
+        "run_id": run_id,
+        "worker_started": started,
+        "note": "running" if started else "queued; start a worker",
+    }
 
 
 # ---------------------------------------------------------------- events and artifacts

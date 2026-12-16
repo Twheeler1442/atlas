@@ -42,11 +42,15 @@ from atlas.coordinator import (
 from atlas.coordinator.plan import Dependency
 from atlas.data_engine.ingest import IngestionError, parse_bytes, parser_config, schema_of, validate_upload
 from atlas.data_engine.investigate import investigate as run_investigation
-from atlas.data_engine.profile import profile_frame
+from atlas.data_engine.profile import parse_datetime, profile_frame
 from atlas.evidence import ArtifactStore
 from atlas.evidence.reproduce import compare_manifests
 from atlas.explain import explain
 from atlas.metadata import Database, dumps, new_id, utcnow
+
+
+def _d(ts) -> str | None:
+    return None if ts is None or pd.isna(ts) else ts.strftime("%Y-%m-%d")
 
 
 class CommandRejected(ValueError):
@@ -86,10 +90,21 @@ class Atlas:
         if row is None:
             raise KeyError(project_id)
         runs = self.db.all(
-            "SELECT id, mission_version_id, state, outcome, created_at FROM runs WHERE project_id = ? ORDER BY created_at DESC",
+            """SELECT r.id, r.mission_version_id, r.state, r.outcome, r.created_at,
+                      (SELECT t0.run_id FROM trials t JOIN trials t0 ON t0.id = t.reproduces_trial_id
+                        WHERE t.run_id = r.id LIMIT 1) AS reproduces_run_id,
+                      (SELECT json_extract(p.config_json, '$.purpose') FROM plans p WHERE p.id = r.plan_id) AS purpose
+               FROM runs r WHERE r.project_id = ? ORDER BY r.created_at DESC""",
             (project_id,),
         )
-        return {**dict(row), "runs": [dict(r) for r in runs]}
+        out = []
+        for r in runs:
+            d = dict(r)
+            d["kind"] = (
+                "reproduction" if d.pop("purpose") == "reproduction" or d["reproduces_run_id"] else "analysis"
+            )
+            out.append(d)
+        return {**dict(row), "runs": out}
 
     # ------------------------------------------------------------------ datasets
 
@@ -499,7 +514,113 @@ class Atlas:
         new = c.with_changes(
             excluded_features=new_excluded, dataset_version_id=dataset_version_id, validation=validation
         )
-        return self.create_mission_version(mv["project_id"], new, created_by=actor, reason="; ".join(applied))
+        created = self.create_mission_version(
+            mv["project_id"], new, created_by=actor, reason="; ".join(applied)
+        )
+        self.investigate(created["id"])
+        return created
+
+    # ------------------------------------------------------------------ readiness and run selection
+
+    ACTIVE_STATES = (
+        RunState.DRAFT,
+        RunState.INVESTIGATING,
+        RunState.REVIEW,
+        RunState.RUNNING,
+        RunState.FINAL_TEST,
+    )
+
+    def active_run(self, mission_version_id: str) -> dict[str, Any] | None:
+        """A non-reproduction run of this mission version that is still working."""
+        rows = self.db.all(
+            "SELECT id, state, plan_id FROM runs WHERE mission_version_id = ? ORDER BY created_at DESC",
+            (mission_version_id,),
+        )
+        for r in rows:
+            if RunState(r["state"]) not in self.ACTIVE_STATES:
+                continue
+            plan = (
+                self.db.one("SELECT config_json FROM plans WHERE id = ?", (r["plan_id"],))
+                if r["plan_id"]
+                else None
+            )
+            if plan and json.loads(plan["config_json"]).get("purpose") == "reproduction":
+                continue
+            return dict(r)
+        return None
+
+    def readiness(self, mission_version_id: str) -> dict[str, Any]:
+        """One server-side answer to "can I train this version, and if not, what is the next step?"."""
+        c = self.contract(mission_version_id)
+        findings = self.findings(mission_version_id)
+        investigated = bool(
+            self.db.one("SELECT 1 FROM profiles WHERE mission_version_id = ?", (mission_version_id,))
+        )
+        blocking = [
+            f
+            for f in findings
+            if f["status"] == FindingStatus.OPEN and Severity(f["severity"]) in BLOCKING_SEVERITIES
+        ]
+        pending = []
+        for f in findings:
+            act = f["proposed_action"]
+            if f["status"] != FindingStatus.ACCEPTED:
+                continue
+            if act["kind"] == ActionKind.EXCLUDE_FEATURE and act["column"] not in c.excluded_features:
+                pending.append({"finding_id": f["finding_id"], "change": f"exclude column {act['column']}"})
+            elif act["kind"] == ActionKind.DEDUPLICATE_ROWS:
+                pending.append({"finding_id": f["finding_id"], "change": "remove duplicate rows"})
+            elif (
+                act["kind"] == ActionKind.CHANGE_SPLIT_STRATEGY
+                and c.validation.strategy != SplitStrategy.GROUP
+            ):
+                pending.append(
+                    {"finding_id": f["finding_id"], "change": f"group the split by {c.entity_key}"}
+                )
+        active = self.active_run(mission_version_id)
+        reasons = self._gate(mission_version_id, c)
+        if not investigated:
+            step = "investigate"
+        elif blocking:
+            step = "decide_findings"
+        elif pending:
+            step = "apply_changes"
+        elif active:
+            step = "wait_for_run"
+        elif reasons:
+            step = "review"
+        else:
+            step = "train"
+        return {
+            "mission_version_id": mission_version_id,
+            "ready_to_train": not reasons and active is None,
+            "reasons": reasons,
+            "blocking": [
+                {"finding_id": f["finding_id"], "check": f["check"], "what": f["explanation"]["what"]}
+                for f in blocking
+            ],
+            "pending_changes": pending,
+            "active_run": active,
+            "next_step": step,
+        }
+
+    def holdout_prior_uses(self, run_id: str) -> list[str]:
+        """Other runs whose final test already read the same holdout rows (same split assignment)."""
+        row = self.db.one(
+            """SELECT s.scope_hash FROM tasks t JOIN splits s ON s.id = json_extract(t.result_json, '$.split_id')
+               WHERE t.run_id = ? AND t.name = 'split'""",
+            (run_id,),
+        )
+        if row is None:
+            return []
+        others = self.db.all(
+            """SELECT DISTINCT t.run_id FROM tasks t JOIN tasks ft ON ft.run_id = t.run_id AND ft.kind = 'final_test'
+                 AND ft.state = 'succeeded'
+               JOIN splits s ON s.id = json_extract(t.result_json, '$.split_id')
+               WHERE t.name = 'split' AND s.scope_hash = ? AND t.run_id != ?""",
+            (row["scope_hash"], run_id),
+        )
+        return [r["run_id"] for r in others]
 
     # ------------------------------------------------------------------ model and variable choice
 
@@ -512,11 +633,95 @@ class Atlas:
             raise CommandRejected("this mission version has not been investigated yet")
         return self.store.get_json(row["artifact_id"])
 
+    def split_roles(self, mission_version_id: str):
+        """Row roles for this mission version (train / validation / final test), known before any run."""
+        from atlas.data_engine.splits import role_array
+
+        cache = self.__dict__.setdefault("_roles_cache", {})
+        if mission_version_id not in cache:
+            c = self.contract(mission_version_id)
+            cache[mission_version_id] = role_array(self.load_frame(c.dataset_version_id), c)
+        return cache[mission_version_id]
+
+    def train_mask(self, mission_version_id: str):
+        from atlas.data_engine.splits import TRAIN
+
+        roles = self.split_roles(mission_version_id)
+        return None if roles is None else roles == TRAIN
+
+    def sealed_roles(self, mission_version_id: str) -> tuple[int, ...]:
+        """Outcomes stay hidden in row views until they have been used for their purpose:
+        validation until a run is evaluated, the final test until a final test has run."""
+        from atlas.data_engine.splits import HOLDOUT, VALIDATION
+
+        runs = [
+            r["id"]
+            for r in self.db.all("SELECT id FROM runs WHERE mission_version_id = ?", (mission_version_id,))
+        ]
+        evaluated = any(self.evaluation(r) for r in runs)
+        tested = any(self.final_evaluation(r) for r in runs)
+        return tuple(x for x, done in ((VALIDATION, evaluated), (HOLDOUT, tested)) if not done)
+
+    def split_preview(self, mission_version_id: str) -> dict[str, Any]:
+        """The split this mission version will use, with every date window and gap, before training."""
+        from atlas.data_engine.splits import SplitError, assign_roles, build_split
+
+        c = self.contract(mission_version_id)
+        dv = self.db.one("SELECT * FROM dataset_versions WHERE id = ?", (c.dataset_version_id,))
+        df = self.load_frame(c.dataset_version_id)
+        try:
+            man = build_split(df, c, dv["content_hash"])["manifest"]
+        except SplitError as exc:
+            f = next((x for x in self.findings(mission_version_id) if x["check"] == "split_infeasible"), None)
+            return {"ok": False, "error": str(exc), "repair": f["evidence"]["repair"] if f else None}
+        _, folds = assign_roles(df, c)
+        dates = parse_datetime(df[c.prediction_timestamp]).dt.normalize()
+        fold_rows = []
+        for k, fold in enumerate(folds):
+            fd, sd = dates.iloc[fold["fit"]], dates.iloc[fold["score"]]
+            gap = (
+                (sd.min() - fd.max()).days
+                if len(fd) and len(sd) and fd.notna().any() and sd.notna().any()
+                else None
+            )
+            fold_rows.append(
+                {
+                    "fold": k,
+                    "fit_rows": int(len(fold["fit"])),
+                    "score_rows": int(len(fold["score"])),
+                    "fit_dates": [_d(fd.min()), _d(fd.max())],
+                    "score_dates": [_d(sd.min()), _d(sd.max())],
+                    "gap_days": gap,
+                    "labels_overlap": gap is not None
+                    and c.validation.strategy == SplitStrategy.TEMPORAL
+                    and gap < c.horizon_days,
+                }
+            )
+        return {
+            "ok": True,
+            "strategy": man["strategy"],
+            "horizon_days": c.horizon_days,
+            "roles": man["roles"],
+            "excluded_rows": man["excluded_rows"],
+            "folds": fold_rows,
+            "checks": man["checks"],
+            "scope_hash": man["scope_hash"],
+            "note": "Fold rows overlap by design (expanding window); a gap shorter than the horizon means a fold's "
+            "training labels look into its scoring period."
+            if c.validation.strategy == SplitStrategy.TEMPORAL
+            else "",
+        }
+
     def advise_models(self, mission_version_id: str) -> dict[str, Any]:
         from atlas.model_advice import advise
 
         c = self.contract(mission_version_id)
-        out = advise(self.load_frame(c.dataset_version_id), self.latest_profile(mission_version_id), c)
+        out = advise(
+            self.load_frame(c.dataset_version_id),
+            self.latest_profile(mission_version_id),
+            c,
+            train_mask=self.train_mask(mission_version_id),
+        )
         out["current"] = [m for m in c.model_families if m != "prior_baseline"]
         return out
 
@@ -615,6 +820,10 @@ class Atlas:
                 reasons.append(
                     f"finding {f['finding_id']} was accepted but {act['column']} is still a feature; create the new mission version"
                 )
+            if f["status"] == FindingStatus.ACCEPTED and act["kind"] == ActionKind.DEDUPLICATE_ROWS:
+                reasons.append(
+                    f"finding {f['finding_id']} was accepted but the duplicate rows are still in this version; create the new mission version"
+                )
             if (
                 f["status"] == FindingStatus.ACCEPTED
                 and act["kind"] == ActionKind.CHANGE_SPLIT_STRATEGY
@@ -641,6 +850,11 @@ class Atlas:
                 return self.run_snapshot(prior["id"])
         mv = self.mission_version(mission_version_id)
         c = MissionContract.model_validate(mv["contract"])
+        active = self.active_run(mission_version_id)
+        if active:
+            raise CommandRejected(
+                f"run {active['id']} for this mission version is still {active['state']}; wait for it or cancel it first"
+            )
         dv = self.db.one("SELECT * FROM dataset_versions WHERE id = ?", (c.dataset_version_id,))
         self.store.get_bytes(dv["source_artifact_id"])  # integrity check before anything is scheduled
         run_id = new_id("run")
@@ -842,6 +1056,7 @@ class Atlas:
             "selection_lock": dict(lock) if lock else None,
             "evaluation": self.evaluation(run_id),
             "final_evaluation": self.final_evaluation(run_id),
+            "holdout_prior_uses": self.holdout_prior_uses(run_id),
         }
 
     def evaluation(self, run_id: str) -> dict[str, Any] | None:
@@ -918,6 +1133,8 @@ class Atlas:
                 (run_id,),
             )["id"],
         }
+        prior_uses = self.holdout_prior_uses(run_id)
+        protocol["holdout_previously_used_by"] = prior_uses
         protocol_hash = hashlib.sha256(dumps(protocol).encode()).hexdigest()
         lock_id = new_id("lock")
         with self.db.tx() as conn:
@@ -935,7 +1152,16 @@ class Atlas:
                     run_id,
                     actor,
                     "selection.lock",
-                    dumps({"protocol_hash": protocol_hash}),
+                    dumps(
+                        {
+                            "protocol_hash": protocol_hash,
+                            "chosen_trial_id": chosen,
+                            "recommended_trial_id": ev["recommended_trial_id"],
+                            "override": chosen != ev["recommended_trial_id"],
+                            "metric": c.metric.name,
+                            "holdout_previously_used_by": prior_uses,
+                        }
+                    ),
                     dumps([protocol["evaluation_artifact"]]),
                     "allowed",
                     rationale or "; ".join(ev["reasons"]),

@@ -62,11 +62,17 @@ def test_rows_columns_and_row_switch(client, small_csv, small_data, monkeypatch)
     assert hit["total"] == int((df["contract_type"] == "two_year").sum())
 
     cols = client.get(f"/api/v1/datasets/{ds}/columns", params={"mission_version_id": mv}).json()
-    assert cols["base_rate"] == pytest.approx(df["churn_30d"].mean())
+    from atlas.data_engine.splits import TRAIN, role_array
+
+    train = role_array(df, MissionContract.model_validate({**TEMPLATE, "dataset_version_id": ds})) == TRAIN
+    assert cols["rate_scope"] == "training rows only"
+    assert cols["base_rate"] == pytest.approx(df["churn_30d"][train].mean())
     ct = next(c for c in cols["columns"] if c["name"] == "contract_type")
     for b in ct["bars"]:
-        sel = df[df["contract_type"] == b["label"]]
-        assert b["count"] == len(sel) and b["rate"] == pytest.approx(sel["churn_30d"].mean())
+        every = df["contract_type"] == b["label"]
+        assert b["count"] == int(every.sum())  # counts use every row; outcome rates use training rows
+        assert b["rate"] == pytest.approx(df["churn_30d"][every & train].mean())
+        assert b["labelled"] == int((every & train).sum())
     roles = {c["name"]: c["role"] for c in cols["columns"]}
     assert roles["churn_30d"] == "target" and roles["subscriber_id"] == "id"
 
@@ -194,3 +200,24 @@ def test_date_features_mask_the_future_and_leave_old_plans_unchanged(small_data)
     from atlas.metadata import dumps
 
     assert off.content_hash() == hashlib.sha256(dumps(data).encode()).hexdigest()
+
+
+def test_report_names_the_users_file_not_synthetic_data(tmp_path):
+    from atlas.data_engine.synthetic import generate
+    from atlas.evidence.report import run_report
+    from atlas.experiment_engine.worker import Worker
+    from atlas.service import Atlas
+    from tests.conftest import SMALL, make_settings
+
+    a = Atlas(make_settings(tmp_path), n_resamples=40)
+    df = generate(SMALL)[0].drop(columns=["termination_date", "save_desk_contact_30d", "record_id"])
+    pid = a.ensure_project("mine")
+    dv = a.ingest(pid, "my_customers.csv", df.drop_duplicates().to_csv(index=False).encode())
+    mv = a.create_mission_version(
+        pid, {**TEMPLATE, "dataset_version_id": dv["id"]}, created_by="u", reason="t"
+    )
+    a.investigate(mv["id"])
+    run = a.start_run(mv["id"], actor="u", approve_plan=True)["run"]["id"]
+    Worker(a, worker_id="t").run_until_idle(run)
+    text = run_report(a, run)
+    assert "your file my_customers.csv" in text and "synthetic" not in text.lower()

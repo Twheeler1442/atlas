@@ -55,7 +55,7 @@ def atlas(tmp_path) -> Atlas:
 
 def ingest_and_mission(a: Atlas, csv: bytes, **changes) -> tuple[str, dict, dict]:
     pid = a.ensure_project("test")
-    dv = a.ingest(pid, "churn.csv", csv)
+    dv = a.ingest(pid, "churn.csv", csv, source_type="synthetic")
     mv = a.create_mission_version(pid, contract_for(dv["id"], **changes), created_by=ACTOR, reason="test")
     return pid, dv, mv
 

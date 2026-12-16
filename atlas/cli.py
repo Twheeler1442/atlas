@@ -58,6 +58,33 @@ def _worker(run_id: str | None, inline: bool) -> None:
 # ------------------------------------------------------------------ commands
 
 
+def _latest_mv(a: Atlas) -> str:
+    row = a.db.one("SELECT id FROM mission_versions ORDER BY created_at DESC LIMIT 1")
+    if row is None:
+        raise CommandRejected("no mission yet; run atlas start first")
+    return row["id"]
+
+
+def _latest_run(a: Atlas) -> str:
+    for r in a.db.all("SELECT id, plan_id FROM runs ORDER BY created_at DESC"):
+        plan = (
+            a.db.one("SELECT config_json FROM plans WHERE id = ?", (r["plan_id"],)) if r["plan_id"] else None
+        )
+        if not (plan and json.loads(plan["config_json"]).get("purpose") == "reproduction"):
+            return r["id"]
+    raise CommandRejected("no run yet")
+
+
+def resolve_ids(args) -> None:
+    """Let every command take `latest` instead of a copied id."""
+    a = None
+    for field, fn in (("mission_version", _latest_mv), ("run", _latest_run)):
+        if getattr(args, field, None) == "latest":
+            a = a or Atlas()
+            setattr(args, field, fn(a))
+            print(f"(latest {field.replace('_', ' ')}: {getattr(args, field)})")
+
+
 def cmd_init(args) -> None:
     a = Atlas()
     print(f"metadata: {a.settings.db_path}\nartifacts: {a.settings.artifact_root}")
@@ -287,7 +314,11 @@ def cmd_resolve(args) -> None:
 
 def cmd_apply(args) -> None:
     mv = Atlas().apply_accepted_findings(args.mission_version, actor=args.actor)
-    print(mv["id"] if mv else "nothing to apply")
+    if not mv:
+        print("nothing to apply")
+        return
+    print(f"{mv['id']}  v{mv['version']} created and checked again")
+    print("next: atlas run latest --approve --work")
 
 
 def cmd_run(args) -> None:
@@ -386,7 +417,7 @@ def cmd_demo(args) -> None:
 
     step("2. ingest: fingerprint and register an immutable dataset version")
     pid = a.ensure_project(args.project)
-    dv = a.ingest(pid, csv.name, csv.read_bytes())
+    dv = a.ingest(pid, csv.name, csv.read_bytes(), source_type="synthetic")
     print(
         f"{dv['id']}  sha256 {dv['content_hash'][:16]}  {dv['n_rows']} x {dv['n_columns']}"
         + (" (already registered)" if dv["duplicate_of"] else "")
@@ -622,6 +653,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        resolve_ids(args)
         args.fn(args)
     except CommandRejected as exc:
         print("rejected:")

@@ -82,8 +82,14 @@ def _curved_signal(df: pd.DataFrame, y: pd.Series, numeric: list[str], seed: int
     return sorted(out, key=lambda r: -r["rate_spread_vs_average"])
 
 
-def advise(df: pd.DataFrame, profile: dict[str, Any], mission: MissionContract) -> dict[str, Any]:
+def advise(
+    df: pd.DataFrame, profile: dict[str, Any], mission: MissionContract, train_mask: np.ndarray | None = None
+) -> dict[str, Any]:
+    """Reads outcomes from training rows only (train_mask), so validation and final-test labels cannot steer
+    which models get tried."""
     y = labels(df, mission)
+    if train_mask is not None:
+        y = y.where(train_mask)
     n_rows = int(y.notna().sum())
     n_pos = int((y == 1).sum())
     cols = {c["name"]: c for c in profile["columns"]}
@@ -95,8 +101,14 @@ def advise(df: pd.DataFrame, profile: dict[str, Any], mission: MissionContract) 
     wide_cats = [n for n in categorical if cols[n]["n_unique"] > 50]
     curved = _curved_signal(df, y, numeric, mission.validation.seed)
 
+    scope = "training rows" if train_mask is not None else "labelled rows"
     facts = [
-        f"{n_rows:,} labelled rows, {n_pos:,} positives ({n_pos / max(n_rows, 1):.1%})",
+        f"{n_rows:,} {scope}, {n_pos:,} positives ({n_pos / max(n_rows, 1):.1%})"
+        + (
+            "; validation and final-test outcomes are held back from this advice"
+            if train_mask is not None
+            else ""
+        ),
         f"{len(numeric)} numeric and {len(categorical)} categorical variables",
     ]
     if curved:
@@ -157,7 +169,10 @@ def advise(df: pd.DataFrame, profile: dict[str, Any], mission: MissionContract) 
         "curved_variables": curved,
         "models": models,
         "recommended": [m for m in CANDIDATES if m in recommended],
-        "note": "This is a read of the data, not a result. Train the ones you want; the run decides.",
+        "note": "This is a read of the training rows, not a result. Train the ones you want; the run decides.",
+        "label_scope": "training rows only"
+        if train_mask is not None
+        else "all labelled rows (split not available)",
     }
 
 
@@ -173,6 +188,7 @@ def choice_verdict(evaluation: dict[str, Any], paired: dict[str, dict[str, Any]]
     if not by_type:
         return {"summary": "no models besides the baseline were trained", "types": []}
     best = next(iter(by_type.values()))
+    recommended = evaluation.get("recommended_trial_id")
     types = []
     ties = []
     for adapter, r in by_type.items():
@@ -194,9 +210,26 @@ def choice_verdict(evaluation: dict[str, Any], paired: dict[str, dict[str, Any]]
             else:
                 entry["verdict"] = "no usable interval"
         else:
-            entry["verdict"] = "best on validation"
+            entry["verdict"] = (
+                "best on validation" if recommended else "highest score, but did not beat the baseline"
+            )
         types.append(entry)
     title = MODEL_INFO.get(best["adapter"], {}).get("title", best["adapter"])
+    if not recommended:
+        vb = best.get("vs_baseline") or {}
+        gap = (
+            f" Its gain over the baseline was {vb['delta']:+.4f} (95% interval {vb['ci_low']:+.4f} to {vb['ci_high']:+.4f})."
+            if vb.get("ci_low") is not None
+            else ""
+        )
+        return {
+            "summary": f"No model beat the baseline by enough to recommend one.{gap} The useful result is that "
+            "these inputs did not predict the outcome better than the base rate; save that finding rather than "
+            "locking a model.",
+            "primary_metric": primary,
+            "types": types,
+            "recommended": None,
+        }
     if len(types) == 1:
         summary = f"{title} was the only model type trained."
     elif ties:
@@ -207,4 +240,4 @@ def choice_verdict(evaluation: dict[str, Any], paired: dict[str, dict[str, Any]]
         )
     else:
         summary = f"{title} is clearly ahead of every other model type on validation."
-    return {"summary": summary, "primary_metric": primary, "types": types}
+    return {"summary": summary, "primary_metric": primary, "types": types, "recommended": recommended}
