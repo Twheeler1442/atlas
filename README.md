@@ -8,7 +8,7 @@
 
 | Where | How |
 |---|---|
-| **In your browser** | **Open in Codespaces** builds a ready environment, runs the full demo (about 30 s) and opens the ATLAS command center in a browser tab with that run loaded. Codespaces uses the visitor's own free GitHub hours. |
+| **In your browser** | **Open in Codespaces** builds a ready environment (first launch takes 2 to 3 minutes), runs the full demo and opens the ATLAS command center in a preview tab inside the editor with that run loaded. For a full browser tab, open the **Ports** tab and click the globe next to *ATLAS command center*. If the page isn't up, run `bash .devcontainer/start.sh` in the terminal. Codespaces uses the visitor's own free GitHub hours. |
 | **On your computer** | Python 3.11+: `pip install -e ".[dev]"`, then `python -m atlas.cli demo` and `python -m atlas.cli serve` (command center on http://127.0.0.1:8000). See Quick start. |
 | **Just the results** | [Measured results](#measured-results): every number comes from the demo run and reproduces exactly. |
 
