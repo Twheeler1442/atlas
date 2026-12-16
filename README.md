@@ -29,8 +29,10 @@ deployment, monitoring, 3D command center) are planned and labeled as such below
 
 ATLAS today builds **yes/no prediction models** (will this customer cancel, will this invoice default) and needs
 three columns: the **outcome**, an **ID** for what each row is about, and the **date** the prediction is made.
-It trains a prior baseline and logistic regression, and recommends the model only if it beats the baseline by a
-margin you set, measured on rows it hasn't seen. Tree models are Phase 5.
+You pick the models (logistic regression, random forest, gradient boosting); ATLAS reads your data and says which
+it expects to fit and why, trains your picks against a prior baseline, and tells you whether the best one is really
+ahead of the others or statistically tied. It recommends a model only if it beats the baseline by a margin you set,
+measured on rows it hasn't seen.
 
 ```bash
 # 1. put your file in data/ (it's git-ignored), then let ATLAS look at it. Nothing is registered yet.
@@ -53,6 +55,23 @@ Targets can be 1/0, Yes/No or True/False (`--positive-label` for anything else).
 (default: train on the past, score the future), `group` (each ID stays on one side) or `stratified_random`.
 `--exclude` drops columns up front. Full guide, flags and limits: [`data/README.md`](data/README.md).
 
+### In the command center
+
+`atlas serve` (already running in Codespaces) adds four tabs next to the run dashboard:
+
+| Tab | What you can do |
+|---|---|
+| **Data** | Page, sort and search the rows. Click a column for its stats and a chart of the outcome rate across its values, against the overall average, so you can see where the outcome concentrates. |
+| **Findings** | Every finding in plain English: what it means, why it matters, what ATLAS suggests, what the fix does. Accept, justify or dismiss each one with your reason, then apply your decisions as a new mission version. |
+| **Models** | ATLAS's read of your data (size, positives, curved effects, wide categories) and a fit rating for each model type. Tick the ones you want, train, then compare: best per type, gain over the baseline, and whether the gap to the best is real or a tie. Lock your pick to score it once on the sealed holdout. |
+| **Variables and weights** | Turn variables on or off, switch ATLAS-built "days since" date variables on or off, and see what each trained model relies on: shuffle importance for every model, and signed weights for logistic regression. |
+
+![Data tab](docs/workbench-data.png)
+![Models tab](docs/workbench-models.png)
+
+The same things from the terminal: `atlas explain`, `atlas models --use`, `atlas variables --drop/--keep/--date-features`,
+`atlas compare <run>`, `atlas weights <run>`.
+
 ## Measured results
 
 From `atlas demo` (seed 7, 35,968 synthetic rows, 3.77% positive rate) on a 2-vCPU cloud sandbox, Python 3.13,
@@ -71,7 +90,7 @@ scikit-learn 1.10.0. Same code and seed give the same numbers. Intervals are 95%
 | Holdout reads refused | 2 of 2 (a trial task before the lock, a second look after the final test) |
 | Reproduction of the selected trial | exact: same dataset, split and feature-plan hashes, identical validation predictions, metric differences 0.0 |
 | Leakage ablation, validation AP | leak kept in: 0.9096; leak excluded: 0.1694 ([`scripts/leakage_ablation.py`](scripts/leakage_ablation.py)) |
-| Tests | 94 passing in about 20 s, including a real worker process killed mid-trial (exit 137) and recovered with no duplicate result |
+| Tests | 100 passing in about 45 s, including a real worker process killed mid-trial (exit 137) and recovered with no duplicate result |
 | Full demo wall time | about 28 s |
 
 The holdout score is lower than validation. That is expected and reported as-is: four candidates were compared on
@@ -131,8 +150,8 @@ flowchart LR
 | A crash cannot fake or duplicate a result | Artifacts, trial, metrics, events and task state commit in one transaction behind a lease compare-and-set ([ADR 0003](docs/adr/0003-sqlite-ledger-content-addressed-artifacts.md)) |
 | Nothing is edited in place | Datasets, missions, plans and splits are versioned; derived data has lineage edges to its source |
 | Every number has a source | Metrics carry a written definition, scope, sample and positive counts; undefined values are null, not 0 |
-| Only allowlisted code runs | Two adapters with strict parameter schemas; joblib loading limited to model packages produced by ATLAS tasks |
-| Raw data stays local | Settings refuse external raw-data transfer and non-localhost binding; the API never serves row-level artifacts |
+| Only allowlisted code runs | Four adapters (baseline, logistic, random forest, gradient boosting) with strict parameter schemas; joblib loading limited to model packages produced by ATLAS tasks |
+| Raw data stays local | Settings refuse external raw-data transfer and non-localhost binding, so rows are only ever visible on your own machine (the Data tab pages through them; `ATLAS_SHOW_ROWS=false` turns that off); stored row-level artifacts are never served |
 
 ## Quick start
 
@@ -140,7 +159,7 @@ flowchart LR
 python -m venv .venv && source .venv/bin/activate     # Windows: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 python -m atlas.cli demo        # full Phase 0-2 slice, about 30 s on a 2-vCPU machine
-python -m pytest                # 94 tests
+python -m pytest                # 100 tests
 python -m atlas.cli serve       # command center on http://127.0.0.1:8000
 ```
 
@@ -207,7 +226,7 @@ tests/                    unit, invariants, integration, security
 | 2 First ML vertical slice | Splits, baseline, logistic, metrics, packages, manifests, reproduction | **done**, plus the Phase 5 locked holdout protocol |
 | 3 Mission control | Guided contract wizard, React shell, pause/resume | partly: leases, cancel, crash recovery and SSE replay are in; wizard and React shell planned |
 | 4 Agent council | Typed LLM proposals through the plan validator, fake provider | planned |
-| 5 Experiment lab | Tree models, bounded search, Model Arena | planned |
+| 5 Experiment lab | Tree models, bounded search, Model Arena | partly: random forest and gradient boosting, user-picked models with data-based advice, per-type paired comparison, weights; wider search planned |
 | 6 to 8 | Registry, local deployment, monitoring, flagship UI | planned |
 
 ## Limitations

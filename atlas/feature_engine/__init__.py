@@ -20,20 +20,34 @@ from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardSc
 
 from atlas.contracts import LogicalType, MissionContract
 from atlas.contracts.models import Strict
+from atlas.data_engine.profile import parse_datetime
 from atlas.metadata import dumps
 
-FEATURE_ENGINE_VERSION = "1.0.0"
+FEATURE_ENGINE_VERSION = "1.1.0"
 MISSING_CATEGORY = "__missing__"
 
 
 class TransformSpec(Strict):
     name: str
     inputs: list[str]
-    algorithm: Literal["numeric_median_impute_indicator_standardize", "categorical_missing_level_onehot"]
+    algorithm: Literal[
+        "numeric_median_impute_indicator_standardize",
+        "categorical_missing_level_onehot",
+        "days_before_prediction_impute_indicator_standardize",
+    ]
     fit_scope: Literal["training_fold"] = "training_fold"
     missing_behavior: str
     unknown_behavior: str
     params: dict[str, Any] = Field(default_factory=dict)
+
+
+class DerivedFeature(Strict):
+    """A variable ATLAS builds itself. Row-wise, so nothing is fitted and it cannot see other rows."""
+
+    name: str
+    source: str
+    kind: Literal["days_before_prediction"] = "days_before_prediction"
+    rule: str
 
 
 class FeaturePlan(Strict):
@@ -44,13 +58,27 @@ class FeaturePlan(Strict):
     categorical: list[str]
     dropped: dict[str, str]
     transforms: list[TransformSpec]
+    derived: list[DerivedFeature] = Field(default_factory=list)
+    prediction_timestamp: str | None = None
 
     def content_hash(self) -> str:
-        return hashlib.sha256(dumps(self.model_dump(mode="json")).encode()).hexdigest()
+        data = self.model_dump(mode="json")
+        if not data["derived"]:
+            # plans without derived features hash exactly as they did before derived features existed
+            data.pop("derived")
+            data.pop("prediction_timestamp")
+            data["engine_version"] = (
+                "1.0.0" if data["engine_version"] == FEATURE_ENGINE_VERSION else data["engine_version"]
+            )
+        return hashlib.sha256(dumps(data).encode()).hexdigest()
+
+    @property
+    def date_inputs(self) -> list[str]:
+        return [self.prediction_timestamp, *(d.source for d in self.derived)] if self.derived else []
 
     @property
     def input_columns(self) -> list[str]:
-        return [*self.numeric, *self.categorical]
+        return [*self.numeric, *self.categorical, *self.date_inputs]
 
 
 def plan_features(mission: MissionContract, profile: dict[str, Any]) -> FeaturePlan:
@@ -62,6 +90,7 @@ def plan_features(mission: MissionContract, profile: dict[str, Any]) -> FeatureP
     dropped: dict[str, str] = {}
     numeric: list[str] = []
     categorical: list[str] = []
+    derived: list[DerivedFeature] = []
     excluded = set(mission.excluded_features)
     for col in profile["columns"]:
         name = col["name"]
@@ -74,8 +103,17 @@ def plan_features(mission: MissionContract, profile: dict[str, Any]) -> FeatureP
             numeric.append(name)
         elif lt in (LogicalType.CATEGORICAL, LogicalType.BOOLEAN):
             categorical.append(name)
+        elif lt == LogicalType.DATETIME and mission.engineer_date_features:
+            derived.append(
+                DerivedFeature(
+                    name=f"days_since_{name}",
+                    source=name,
+                    rule=f"days from {name} to {mission.prediction_timestamp}; values after the prediction date are treated as missing",
+                )
+            )
+            dropped[name] = f"raw datetime; used through the derived feature days_since_{name}"
         elif lt == LogicalType.DATETIME:
-            dropped[name] = "raw datetime; needs an explicit prediction-time-safe derived feature (planned)"
+            dropped[name] = "raw datetime; turn on engineer_date_features to derive days-before-prediction"
         elif lt == LogicalType.IDENTIFIER:
             dropped[name] = "identifier; would let a model memorize rows"
         elif lt == LogicalType.TEXT:
@@ -105,12 +143,24 @@ def plan_features(mission: MissionContract, profile: dict[str, Any]) -> FeatureP
                 unknown_behavior="levels unseen in the training fold encode as all zeros",
             )
         )
+    if derived:
+        transforms.append(
+            TransformSpec(
+                name="dates",
+                inputs=[mission.prediction_timestamp, *(d.source for d in derived)],
+                algorithm="days_before_prediction_impute_indicator_standardize",
+                missing_behavior="missing or after-prediction dates become missing; median of the training fold, plus a 0/1 missing indicator",
+                unknown_behavior="unparseable dates coerced to missing",
+            )
+        )
     return FeaturePlan(
         mission_version=mission.version,
         numeric=numeric,
         categorical=categorical,
         dropped=dropped,
         transforms=transforms,
+        derived=derived,
+        prediction_timestamp=mission.prediction_timestamp if derived else None,
     )
 
 
@@ -124,6 +174,22 @@ def to_category_frame(x: Any) -> np.ndarray:
     return df.apply(lambda s: s.map(lambda v: MISSING_CATEGORY if pd.isna(v) else str(v))).to_numpy(
         dtype=object
     )
+
+
+def days_before_prediction(x: Any) -> np.ndarray:
+    """First column is the prediction timestamp; every other column becomes days before it.
+    A date after the prediction timestamp is not knowable at prediction time, so it becomes missing."""
+    df = pd.DataFrame(x)
+    pred = parse_datetime(df.iloc[:, 0])
+    out = []
+    for i in range(1, df.shape[1]):
+        days = (pred - parse_datetime(df.iloc[:, i])).dt.total_seconds() / 86400.0
+        out.append(days.where(days >= 0))
+    return pd.concat(out, axis=1).to_numpy(dtype=float)
+
+
+def days_feature_names(transformer: Any, input_features: Any) -> np.ndarray:
+    return np.asarray([f"days_since_{c}" for c in list(input_features)[1:]], dtype=object)
 
 
 def build_preprocessor(plan: FeaturePlan) -> ColumnTransformer:
@@ -155,6 +221,23 @@ def build_preprocessor(plan: FeaturePlan) -> ColumnTransformer:
                 plan.categorical,
             )
         )
+    if plan.derived:
+        parts.append(
+            (
+                "dates",
+                Pipeline(
+                    [
+                        (
+                            "days",
+                            FunctionTransformer(days_before_prediction, feature_names_out=days_feature_names),
+                        ),
+                        ("impute", SimpleImputer(strategy="median", add_indicator=True)),
+                        ("scale", StandardScaler()),
+                    ]
+                ),
+                plan.date_inputs,
+            )
+        )
     if not parts:
         raise ValueError("feature plan has no usable input columns")
     return ColumnTransformer(parts, remainder="drop", verbose_feature_names_out=True)
@@ -175,6 +258,14 @@ def fitted_summary(preprocessor: ColumnTransformer) -> dict[str, Any]:
                 else [],
                 "scale_mean": [float(v) for v in sc.mean_],
                 "scale_std": [float(v) for v in sc.scale_],
+            }
+        elif name == "dates":
+            imp = trans.named_steps["impute"]
+            derived = [f"days_since_{c}" for c in list(cols)[1:]]
+            out["dates"] = {
+                "prediction_timestamp": cols[0],
+                "derived": derived,
+                "medians_days": dict(zip(derived, map(float, imp.statistics_), strict=False)),
             }
         elif name == "categorical":
             enc = trans.named_steps["onehot"]

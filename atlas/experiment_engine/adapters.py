@@ -13,6 +13,7 @@ from pydantic import Field, ValidationError
 from sklearn.base import BaseEstimator
 from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 
@@ -34,6 +35,22 @@ class LogisticParams(Strict):
     C: float = Field(default=1.0, gt=0, le=1e4)
     class_weight: Literal["balanced"] | None = None
     max_iter: int = Field(default=2000, ge=100, le=20000)
+
+
+class GradientBoostingParams(Strict):
+    learning_rate: float = Field(default=0.1, gt=0, le=1)
+    max_iter: int = Field(default=200, ge=10, le=2000)
+    max_leaf_nodes: int = Field(default=31, ge=4, le=255)
+    min_samples_leaf: int = Field(default=20, ge=1, le=1000)
+    l2_regularization: float = Field(default=0.0, ge=0, le=100)
+
+
+class RandomForestParams(Strict):
+    n_estimators: int = Field(default=300, ge=10, le=2000)
+    max_depth: int | None = Field(default=None, ge=2, le=64)
+    min_samples_leaf: int = Field(default=5, ge=1, le=1000)
+    max_features: Literal["sqrt", "log2"] | float = "sqrt"
+    class_weight: Literal["balanced", "balanced_subsample"] | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +81,27 @@ class Adapter:
                 solver="lbfgs",
                 random_state=seed,
             )
+        if self.name == "random_forest":
+            return RandomForestClassifier(
+                n_estimators=p["n_estimators"],
+                max_depth=p["max_depth"],
+                min_samples_leaf=p["min_samples_leaf"],
+                max_features=p["max_features"],
+                class_weight=p["class_weight"],
+                n_jobs=1,
+                random_state=seed,
+            )
+        if self.name == "gradient_boosting":
+            # fixed iteration count (no early stopping) so a trial reproduces exactly from its manifest
+            return HistGradientBoostingClassifier(
+                learning_rate=p["learning_rate"],
+                max_iter=p["max_iter"],
+                max_leaf_nodes=p["max_leaf_nodes"],
+                min_samples_leaf=p["min_samples_leaf"],
+                l2_regularization=p["l2_regularization"],
+                early_stopping=False,
+                random_state=seed,
+            )
         raise AdapterError(f"no estimator for {self.name}")  # pragma: no cover
 
     def build(self, params: dict, preprocessor: ColumnTransformer, seed: int) -> Pipeline:
@@ -86,6 +124,22 @@ ADAPTERS: dict[str, Adapter] = {
         outputs=("probability",),
         params_model=LogisticParams,
         description="L2-regularized logistic regression (lbfgs) on standardized numeric and one-hot categorical features.",
+    ),
+    "random_forest": Adapter(
+        name="random_forest",
+        version="1.0.0",
+        supported_tasks=("binary_classification",),
+        outputs=("probability",),
+        params_model=RandomForestParams,
+        description="Many decision trees averaged together: robust, handles interactions, little tuning needed.",
+    ),
+    "gradient_boosting": Adapter(
+        name="gradient_boosting",
+        version="1.0.0",
+        supported_tasks=("binary_classification",),
+        outputs=("probability",),
+        params_model=GradientBoostingParams,
+        description="Histogram gradient-boosted trees: picks up thresholds and interactions a linear model cannot.",
     ),
 }
 

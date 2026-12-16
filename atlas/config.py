@@ -28,6 +28,7 @@ class Settings(BaseModel):
     lease_seconds: float = Field(default=60.0, gt=0)
     llm_provider: str = Field(default="none", pattern=r"^(none|fake)$")
     allow_external_raw_data: bool = False
+    show_rows: bool = True
     host: str = "127.0.0.1"
     port: int = Field(default=8000, ge=1, le=65535)
 
@@ -62,6 +63,7 @@ _ENV_MAP = {
     "ATLAS_LEASE_SECONDS": "lease_seconds",
     "ATLAS_LLM_PROVIDER": "llm_provider",
     "ATLAS_ALLOW_EXTERNAL_RAW_DATA": "allow_external_raw_data",
+    "ATLAS_SHOW_ROWS": "show_rows",
     "ATLAS_HOST": "host",
     "ATLAS_PORT": "port",
 }

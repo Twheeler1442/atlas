@@ -204,6 +204,140 @@ def apply_findings(mission_version_id: str, body: ActorIn) -> dict[str, Any]:
     return mv
 
 
+# ---------------------------------------------------------------- explore, models and variables
+
+
+@lru_cache(maxsize=4)
+def _frame(dataset_version_id: str):
+    # dataset versions are immutable, so a cached frame can never go stale
+    return atlas().load_frame(dataset_version_id)
+
+
+@app.get("/api/v1/datasets/{dataset_version_id}/rows")
+def dataset_rows(
+    dataset_version_id: str,
+    offset: int = 0,
+    limit: int = Query(default=50, le=200),
+    sort: str | None = None,
+    desc: bool = False,
+    q: str | None = None,
+    column: str | None = None,
+) -> dict[str, Any]:
+    from atlas.data_engine.explore import rows
+
+    if not atlas().settings.show_rows:
+        raise HTTPException(status_code=403, detail="row viewing is turned off (ATLAS_SHOW_ROWS=false)")
+    return rows(
+        _frame(dataset_version_id), offset=offset, limit=limit, sort=sort, desc=desc, q=q, column=column
+    )
+
+
+@lru_cache(maxsize=8)
+def _columns(dataset_version_id: str, mission_version_id: str | None) -> dict[str, Any]:
+    from atlas.data_engine.explore import column_summaries
+
+    mission = atlas().contract(mission_version_id) if mission_version_id else None
+    return column_summaries(_frame(dataset_version_id), mission)
+
+
+@app.get("/api/v1/datasets/{dataset_version_id}/columns")
+def dataset_columns(dataset_version_id: str, mission_version_id: str | None = None) -> dict[str, Any]:
+    return _columns(dataset_version_id, mission_version_id)
+
+
+@app.get("/api/v1/missions/{mission_version_id}/advice")
+def model_advice(mission_version_id: str) -> dict[str, Any]:
+    return atlas().advise_models(mission_version_id)
+
+
+@app.get("/api/v1/missions/{mission_version_id}/variables")
+def mission_variables(mission_version_id: str) -> dict[str, Any]:
+    return atlas().variables(mission_version_id)
+
+
+class ReviseIn(BaseModel):
+    actor: str = "user:api"
+    models: list[str] | None = None
+    drop: list[str] | None = None
+    keep: list[str] | None = None
+    date_features: bool | None = None
+
+
+@app.post("/api/v1/missions/{mission_version_id}/revise", status_code=201)
+def revise_mission(mission_version_id: str, body: ReviseIn) -> dict[str, Any]:
+    return atlas().revise(
+        mission_version_id,
+        actor=body.actor,
+        models=body.models,
+        drop=body.drop,
+        keep=body.keep,
+        date_features=body.date_features,
+    )
+
+
+def _spawn_worker(run_id: str) -> bool:
+    """Start an out-of-process worker for this run, as `atlas run --work` does. Off in tests."""
+    import subprocess
+    import sys
+
+    from atlas.cli import _worker_env
+
+    if atlas().settings.env == "test":
+        return False
+    root = Path(__file__).resolve().parent.parent.parent
+    subprocess.Popen(
+        [sys.executable, "-m", "apps.worker.main", "--until-idle", "--run", run_id],
+        cwd=root,
+        env=_worker_env(root),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return True
+
+
+class TrainIn(BaseModel):
+    actor: str = "user:api"
+
+
+@app.post("/api/v1/missions/{mission_version_id}/train", status_code=201)
+def train(mission_version_id: str, body: TrainIn) -> dict[str, Any]:
+    out = atlas().start_run(mission_version_id, actor=body.actor, approve_plan=True)
+    run = out["run"]
+    if run["state"] == "blocked" or out.get("blocked_reasons"):
+        raise CommandRejected(out.get("blocked_reasons") or ["the run was blocked"])
+    out["worker_started"] = _spawn_worker(run["id"])
+    return out
+
+
+@app.get("/api/v1/runs/{run_id}/weights")
+def run_weights(run_id: str) -> dict[str, Any]:
+    """What the best model of each type relies on (permutation importance, coefficients, tree importance)."""
+    a = atlas()
+    snap = a.run_snapshot(run_id)
+    ev = snap.get("evaluation")
+    if not ev:
+        raise CommandRejected("this run has no evaluation yet")
+    best: dict[str, dict[str, Any]] = {}
+    for r in ev["leaderboard"]:
+        if r["adapter"] != "prior_baseline":
+            best.setdefault(r["adapter"], r)
+    out = []
+    for adapter, r in best.items():
+        t = a.db.one("SELECT manifest_artifact_id, params_json FROM trials WHERE id = ?", (r["trial_id"],))
+        m = a.store.get_json(t["manifest_artifact_id"])
+        out.append(
+            {
+                "model": adapter,
+                "trial_id": r["trial_id"],
+                "params": json.loads(t["params_json"]),
+                "weights": m.get("weights"),
+                "derived": m["feature_plan"].get("derived", []),
+            }
+        )
+    return {"run_id": run_id, "models": out, "model_choice": ev.get("model_choice")}
+
+
 # ---------------------------------------------------------------- runs
 
 
@@ -247,7 +381,9 @@ class LockIn(BaseModel):
 
 @app.post("/api/v1/runs/{run_id}/selection")
 def lock(run_id: str, body: LockIn) -> dict[str, Any]:
-    return atlas().lock_selection(run_id, actor=body.actor, trial_id=body.trial_id, rationale=body.rationale)
+    out = atlas().lock_selection(run_id, actor=body.actor, trial_id=body.trial_id, rationale=body.rationale)
+    out["worker_started"] = _spawn_worker(run_id)
+    return out
 
 
 @app.get("/api/v1/runs/{run_id}/report", response_class=StreamingResponse)

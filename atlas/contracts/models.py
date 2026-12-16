@@ -15,7 +15,7 @@ from .enums import (
     SplitStrategy,
 )
 
-SUPPORTED_ADAPTERS = ("prior_baseline", "logistic")
+SUPPORTED_ADAPTERS = ("prior_baseline", "logistic", "random_forest", "gradient_boosting")
 SUPPORTED_METRICS = ("average_precision", "roc_auc", "log_loss", "brier")
 
 
@@ -122,9 +122,10 @@ class MissionContract(Strict):
     prediction_timestamp: str
     horizon_days: int = Field(ge=1, le=3650)
     excluded_features: list[str] = Field(default_factory=list)
+    engineer_date_features: bool = False
     validation: ValidationSpec
     metric: MetricSpec
-    model_families: list[Literal["prior_baseline", "logistic"]]
+    model_families: list[Literal["prior_baseline", "logistic", "random_forest", "gradient_boosting"]]
     search: dict[str, dict[str, list[float | int | str | None]]] = Field(default_factory=dict)
     budget: Budget = Field(default_factory=Budget)
     data_policy: DataPolicy = Field(default_factory=DataPolicy)
@@ -161,7 +162,7 @@ class MissionContract(Strict):
 
 
 class TrialSpec(Strict):
-    adapter: Literal["prior_baseline", "logistic"]
+    adapter: Literal["prior_baseline", "logistic", "random_forest", "gradient_boosting"]
     params: dict[str, float | int | str | None] = Field(default_factory=dict)
     seed: int
 

@@ -91,12 +91,155 @@ def cmd_start(args) -> None:
         split=args.split,
         metric=args.metric,
         exclude=args.exclude,
+        models=args.models,
+        date_features=not args.no_date_features,
         actor=args.actor,
     )
     if out["mode"] == "inspect":
         print_inspect(path, out)
     else:
         print_started(out, args.project)
+
+
+def cmd_explain(args) -> None:
+    for f in Atlas().findings(args.mission_version):
+        e = f["explanation"]
+        cols = ", ".join(f["affected_columns"]) or "-"
+        print(
+            f"\n{f['finding_id']}  {f['severity'].upper()} ({e['severity_meaning']})  status: {f['status']}"
+        )
+        print(f"  {f['check']} on {cols}: {e['evidence']}")
+        print(f"  What it means:  {e['what']}")
+        print(f"  Why it matters: {e['why']}")
+        print(f"  ATLAS suggests: {e['recommend']}")
+        print(f"  The fix:        {e['fix']}")
+
+
+def cmd_models(args) -> None:
+    from atlas.start import print_advice
+
+    a = Atlas()
+    if args.use:
+        new = a.revise(args.mission_version, actor=args.actor, models=args.use)
+        print(f"{new['id']}  v{new['version']}: {new.get('reason', 'models updated')}")
+        print(f"next: atlas run {new['id']} --approve --work")
+        return
+    adv = a.advise_models(args.mission_version)
+    print_advice(adv, args.mission_version)
+    for m in adv["models"]:
+        print(f"\n{m['title']}: {m['how']}")
+        print(f"  good at: {m['good_at']}\n  weak at: {m['weak_at']}\n  speed:   {m['speed']}")
+
+
+def cmd_variables(args) -> None:
+    a = Atlas()
+    if args.drop or args.keep or args.date_features:
+        new = a.revise(
+            args.mission_version,
+            actor=args.actor,
+            drop=args.drop,
+            keep=args.keep,
+            date_features=None if not args.date_features else args.date_features == "on",
+        )
+        print(f"{new['id']}  v{new['version']} (investigated)")
+        print(f"next: atlas variables {new['id']}   or   atlas run {new['id']} --approve --work")
+        return
+    v = a.variables(args.mission_version)
+    print(f"used ({len(v['used']) + len(v['derived'])}):")
+    for c in v["numeric"]:
+        print(f"  {c:<32} numeric")
+    for c in v["categorical"]:
+        print(f"  {c:<32} category")
+    for d in v["derived"]:
+        print(f"  {d['name']:<32} built by ATLAS: {d['rule']}")
+    print(f"  + {v['missing_flags']}")
+    print("not used:")
+    for c, why in v["dropped"].items():
+        print(f"  {c:<32} {why}")
+    print(f"date features: {'on' if v['engineer_date_features'] else 'off'}")
+    print(f"change: atlas variables {args.mission_version} --drop COL --keep COL --date-features on|off")
+
+
+def _run_evaluation(a: Atlas, run_id: str) -> dict[str, Any]:
+    snap = a.run_snapshot(run_id)
+    ev = snap.get("evaluation")
+    if not ev:
+        raise CommandRejected(f"run {run_id} has no evaluation yet")
+    return ev
+
+
+def cmd_compare(args) -> None:
+    a = Atlas()
+    ev = _run_evaluation(a, args.run)
+    metric = ev["primary_metric"]["name"]
+    print(f"validation {metric}, best first (95% interval):")
+    for r in ev["leaderboard"]:
+        v = r["validation"][metric]
+        d = r.get("vs_baseline") or {}
+        vs = (
+            f"  vs baseline {d['delta']:+.4f} ({d['ci_low']:+.4f} to {d['ci_high']:+.4f})"
+            if d.get("ci_low") is not None
+            else ""
+        )
+        print(
+            f"  {r['trial_id']}  {r['adapter']:<18} {v['value']:.4f} ({v['ci_low']:.4f} to {v['ci_high']:.4f}){vs}"
+        )
+    mc = ev.get("model_choice")
+    if mc:
+        print(f"\n{mc['summary']}")
+        for t in mc["types"]:
+            d = t.get("best_minus_this") or {}
+            gap = (
+                f"  best minus this {d['delta']:+.4f} ({d['ci_low']:+.4f} to {d['ci_high']:+.4f})"
+                if d.get("ci_low") is not None
+                else ""
+            )
+            print(f"  {t['title']:<20} {t['value']:.4f}  {t['verdict']}{gap}")
+    print("\n" + "; ".join(ev["reasons"]))
+    print(
+        f"lock a model: atlas lock {args.run} --trial <trial id> --work   (default: ATLAS's recommendation)"
+    )
+
+
+def cmd_weights(args) -> None:
+    a = Atlas()
+    trials = a.db.all(
+        "SELECT * FROM trials WHERE run_id = ? AND reproduces_trial_id IS NULL ORDER BY created_at",
+        (args.run,),
+    )
+    if args.trial:
+        trials = [t for t in trials if t["id"] == args.trial]
+    if not trials:
+        raise CommandRejected("no trials found")
+    best: dict[str, dict] = {}
+    if not args.trial:
+        ev = _run_evaluation(a, args.run)
+        for r in ev["leaderboard"]:
+            best.setdefault(r["adapter"], r)
+        trials = [t for t in trials if t["id"] in {r["trial_id"] for r in best.values()}]
+    for t in trials:
+        w = a.store.get_json(t["manifest_artifact_id"]).get("weights") or {}
+        if t["adapter"] == "prior_baseline":
+            continue
+        print(f"\n{t['adapter']}  {t['id']}  {t['params_json']}")
+        if "note" in w:
+            continue
+        perm = (w.get("permutation") or {}).get("variables", [])[: args.top]
+        if perm:
+            print(f"  importance: drop in {w['metric']} when the variable is shuffled")
+            top = max(abs(p["drop_mean"]) for p in perm) or 1
+            for p in perm:
+                bar = "#" * max(0, round(20 * p["drop_mean"] / top))
+                print(f"    {p['variable']:<30} {p['drop_mean']:+.4f}  {bar}")
+        coef = (w.get("coefficients") or {}).get("features", [])[: args.top]
+        if coef:
+            print(
+                "  weights (+ raises the prediction, - lowers it; numbers per standard deviation, categories vs their average level)"
+            )
+            for c in coef:
+                print(
+                    f"    {c['feature']:<44} {c['weight']:+.3f}  odds x{c['odds_ratio']:.2f}  {c['direction']}"
+                )
 
 
 def cmd_ingest(args) -> None:
@@ -399,6 +542,30 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--exclude", nargs="*", default=[], help="columns never to use as features")
     st.add_argument("--name", help="mission name (default: the file name)")
     st.add_argument("--project", default="my-project")
+    st.add_argument(
+        "--models",
+        nargs="+",
+        help="model types to train: logistic random_forest gradient_boosting (default: all)",
+    )
+    st.add_argument(
+        "--no-date-features", action="store_true", help="don't build days-since variables from date columns"
+    )
+    ex = add("explain", cmd_explain, "explain every finding in plain English")
+    ex.add_argument("mission_version")
+    mo = add("models", cmd_models, "see which models suit your data, or pick them with --use")
+    mo.add_argument("mission_version")
+    mo.add_argument("--use", nargs="+", help="logistic random_forest gradient_boosting")
+    va = add("variables", cmd_variables, "see the variables the models use; drop or keep one")
+    va.add_argument("mission_version")
+    va.add_argument("--drop", nargs="+")
+    va.add_argument("--keep", nargs="+")
+    va.add_argument("--date-features", choices=["on", "off"])
+    co = add("compare", cmd_compare, "compare trained models: which is best, and is it really better")
+    co.add_argument("run")
+    we = add("weights", cmd_weights, "what each model relies on: importance and weights")
+    we.add_argument("run")
+    we.add_argument("--trial", help="one trial (default: the best of each model type)")
+    we.add_argument("--top", type=int, default=15)
     add("init", cmd_init, "create the metadata store and artifact directories")
     g = add("generate", cmd_generate, "write the synthetic telecom churn dataset")
     g.add_argument("--seed", type=int, default=7)

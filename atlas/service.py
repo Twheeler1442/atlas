@@ -10,6 +10,7 @@ import hashlib
 import json
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from atlas.config import Settings, get_settings
@@ -44,6 +45,7 @@ from atlas.data_engine.investigate import investigate as run_investigation
 from atlas.data_engine.profile import profile_frame
 from atlas.evidence import ArtifactStore
 from atlas.evidence.reproduce import compare_manifests
+from atlas.explain import explain
 from atlas.metadata import Database, dumps, new_id, utcnow
 
 
@@ -84,7 +86,7 @@ class Atlas:
         if row is None:
             raise KeyError(project_id)
         runs = self.db.all(
-            "SELECT id, state, outcome, created_at FROM runs WHERE project_id = ? ORDER BY created_at DESC",
+            "SELECT id, mission_version_id, state, outcome, created_at FROM runs WHERE project_id = ? ORDER BY created_at DESC",
             (project_id,),
         )
         return {**dict(row), "runs": [dict(r) for r in runs]}
@@ -420,6 +422,7 @@ class Atlas:
         for r in rows:
             f = json.loads(r["finding_json"])
             f["status"] = r["status"]
+            f["explanation"] = explain(f)
             out.append(f)
         return sorted(out, key=lambda f: (order[f["severity"]], f["check"], f["finding_id"]))
 
@@ -497,6 +500,102 @@ class Atlas:
             excluded_features=new_excluded, dataset_version_id=dataset_version_id, validation=validation
         )
         return self.create_mission_version(mv["project_id"], new, created_by=actor, reason="; ".join(applied))
+
+    # ------------------------------------------------------------------ model and variable choice
+
+    def latest_profile(self, mission_version_id: str) -> dict[str, Any]:
+        row = self.db.one(
+            "SELECT artifact_id FROM profiles WHERE mission_version_id = ? ORDER BY created_at DESC LIMIT 1",
+            (mission_version_id,),
+        )
+        if row is None:
+            raise CommandRejected("this mission version has not been investigated yet")
+        return self.store.get_json(row["artifact_id"])
+
+    def advise_models(self, mission_version_id: str) -> dict[str, Any]:
+        from atlas.model_advice import advise
+
+        c = self.contract(mission_version_id)
+        out = advise(self.load_frame(c.dataset_version_id), self.latest_profile(mission_version_id), c)
+        out["current"] = [m for m in c.model_families if m != "prior_baseline"]
+        return out
+
+    def variables(self, mission_version_id: str) -> dict[str, Any]:
+        from atlas.feature_engine import plan_features
+
+        c = self.contract(mission_version_id)
+        plan = plan_features(c, self.latest_profile(mission_version_id))
+        return {
+            "used": [*plan.numeric, *plan.categorical],
+            "numeric": plan.numeric,
+            "categorical": plan.categorical,
+            "derived": [d.model_dump() for d in plan.derived],
+            "dropped": plan.dropped,
+            "excluded": list(c.excluded_features),
+            "engineer_date_features": c.engineer_date_features,
+            "missing_flags": "every numeric and date variable gets a 0/1 missing flag when the training fold has gaps; "
+            "categories get their own 'missing' level",
+        }
+
+    def revise(
+        self,
+        mission_version_id: str,
+        *,
+        actor: str,
+        models: list[str] | None = None,
+        drop: list[str] | None = None,
+        keep: list[str] | None = None,
+        date_features: bool | None = None,
+    ) -> dict[str, Any]:
+        """New mission version with the models and variables you chose, investigated and ready to run."""
+        from atlas.model_advice import CANDIDATES, DEFAULT_SEARCH
+
+        mv = self.mission_version(mission_version_id)
+        c = MissionContract.model_validate(mv["contract"])
+        changes: dict[str, Any] = {}
+        notes: list[str] = []
+        if models is not None:
+            bad = [m for m in models if m not in CANDIDATES]
+            if bad:
+                raise CommandRejected(
+                    f"unknown model type(s): {', '.join(bad)}; choose from {', '.join(CANDIDATES)}"
+                )
+            if not models:
+                raise CommandRejected("pick at least one model besides the baseline")
+            chosen = [m for m in CANDIDATES if m in models]
+            search = {m: c.search.get(m) or DEFAULT_SEARCH[m] for m in chosen}
+            n_trials = 1 + sum(
+                int(np.prod([len(v) for v in sp.values()])) if sp else 1 for sp in search.values()
+            )
+            budget = c.budget.model_dump()
+            budget["max_trials"] = max(budget["max_trials"], n_trials)
+            changes.update(model_families=["prior_baseline", *chosen], search=search, budget=budget)
+            notes.append(f"models: {', '.join(chosen)}")
+        excluded = list(c.excluded_features)
+        for col in drop or []:
+            if col in (c.target, c.entity_key, c.prediction_timestamp):
+                raise CommandRejected(
+                    f"{col} is the target, ID or date column, so it is never a feature anyway"
+                )
+            if col not in excluded:
+                excluded.append(col)
+                notes.append(f"drop {col}")
+        for col in keep or []:
+            if col in excluded:
+                excluded.remove(col)
+                notes.append(f"keep {col}")
+        if excluded != list(c.excluded_features):
+            changes["excluded_features"] = excluded
+        if date_features is not None and date_features != c.engineer_date_features:
+            changes["engineer_date_features"] = date_features
+            notes.append(f"date features {'on' if date_features else 'off'}")
+        if not changes:
+            raise CommandRejected("nothing changed")
+        new = self.create_mission_version(
+            mv["project_id"], c.with_changes(**changes), created_by=actor, reason="; ".join(notes)
+        )
+        self.investigate(new["id"])
+        return new
 
     # ------------------------------------------------------------------ runs
 

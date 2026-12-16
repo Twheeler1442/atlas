@@ -19,6 +19,20 @@
     <div class="stream" id="stream" role="status"><span class="dot"></span><span class="label">connecting</span></div>
   </header>
 
+  <nav class="tabs" aria-label="Views">
+    <button data-tab="run" aria-selected="true">Run dashboard</button>
+    <button data-tab="data" aria-selected="false">Data</button>
+    <button data-tab="findings" aria-selected="false">Findings</button>
+    <button data-tab="models" aria-selected="false">Models</button>
+    <button data-tab="variables" aria-selected="false">Variables and weights</button>
+    <label class="ctl wb-mv">Mission version <select id="wb-mission"></select></label>
+  </nav>
+
+  <section id="workbench" class="workbench" hidden aria-live="polite">
+    <div id="wb-toast" class="toast" hidden role="status"></div>
+    <div id="wb-body"></div>
+  </section>
+
   <main class="grid">
     <aside class="panel left" aria-labelledby="radar-h">
       <h2 id="radar-h">Leakage Radar and data findings</h2>
@@ -79,5 +93,6 @@
     <ol id="events" class="events"></ol>
   </footer>
   <script src="/static/app.js" type="module"></script>
+  <script src="/static/workbench.js" type="module"></script>
 </body>
 </html>

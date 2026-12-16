@@ -17,6 +17,7 @@ import pandas as pd
 
 from atlas.contracts import FindingStatus
 from atlas.data_engine.profile import parse_datetime
+from atlas.model_advice import CANDIDATES, DEFAULT_SEARCH, MODEL_INFO
 from atlas.service import Atlas, CommandRejected
 
 TEMPLATE = Path(__file__).resolve().parent.parent / "config" / "missions" / "telecom_churn_30d.json"
@@ -138,6 +139,8 @@ def build_contract(
     split: str,
     metric: str,
     exclude: list[str],
+    models: list[str] | None = None,
+    date_features: bool = True,
 ) -> dict[str, Any]:
     missing = [c for c in (target, entity, date, *exclude) if c not in df.columns]
     if missing:
@@ -167,7 +170,26 @@ def build_contract(
     if split == "group":
         c["validation"]["group_key"] = entity
     c["metric"] = {"name": metric, "direction": METRICS[metric], "min_improvement": 0.0}
+    unknown = [m for m in (models or []) if m not in CANDIDATES]
+    if unknown:
+        raise CommandRejected(
+            f"unknown model type(s): {', '.join(unknown)}; choose from {', '.join(CANDIDATES)}"
+        )
+    chosen = [m for m in CANDIDATES if m in (models or CANDIDATES)]
+    c["model_families"] = ["prior_baseline", *chosen]
+    c["search"] = {m: DEFAULT_SEARCH[m] for m in chosen}
+    c["budget"]["max_trials"] = max(
+        c["budget"]["max_trials"], 1 + sum(_grid_size(DEFAULT_SEARCH[m]) for m in chosen)
+    )
+    c["engineer_date_features"] = date_features
     return c
+
+
+def _grid_size(space: dict[str, list]) -> int:
+    n = 1
+    for v in space.values():
+        n *= len(v)
+    return n
 
 
 def start(
@@ -184,6 +206,8 @@ def start(
     split: str = "temporal",
     metric: str = "average_precision",
     exclude: list[str] | None = None,
+    models: list[str] | None = None,
+    date_features: bool = True,
     actor: str = "user:cli",
 ) -> dict[str, Any]:
     """Returns {"mode": "inspect", ...} when columns are missing, else the registered ids and findings."""
@@ -210,6 +234,8 @@ def start(
         split=split,
         metric=metric,
         exclude=exclude or [],
+        models=models,
+        date_features=date_features,
     )
     dv = a.ingest(pid, path.name, path.read_bytes())
     contract = build_contract(
@@ -224,6 +250,8 @@ def start(
         split=split,
         metric=metric,
         exclude=exclude or [],
+        models=models,
+        date_features=date_features,
     )
     existing = a.db.one(
         "SELECT current_version FROM missions WHERE project_id = ? AND name = ?",
@@ -239,6 +267,8 @@ def start(
         "mission": mv,
         "contract": contract,
         "findings": inv["findings"],
+        "advice": a.advise_models(mv["id"]),
+        "models_chosen": models is not None,
     }
 
 
@@ -274,7 +304,8 @@ def print_started(out: dict[str, Any], project: str) -> None:
     print(f"mission    {mv['id']}  {c['mission_id']} v{mv['version']}: {c['objective']}")
     print(
         f"           split {c['validation']['strategy']}, metric {c['metric']['name']}, "
-        f"models: baseline vs logistic regression, 20% holdout sealed until you lock a selection"
+        f"date features {'on' if c['engineer_date_features'] else 'off'}, "
+        "20% holdout sealed until you lock a selection"
     )
     open_ = [f for f in findings if f["status"] == FindingStatus.OPEN]
     blocking = [f for f in open_ if f["severity"] in ("critical", "high")]
@@ -284,6 +315,13 @@ def print_started(out: dict[str, Any], project: str) -> None:
         print(
             f"  {f['finding_id']}  {f['severity']:<8} {f['status']:<9} {f['check']:<32} {cols:<22} {f['summary']}"
         )
+        if f["status"] == FindingStatus.OPEN and f["severity"] in ("critical", "high"):
+            print(f"      why it matters: {f['explanation']['why']}")
+    print(f"  every finding in plain English: atlas explain {mv['id']}")
+
+    print_advice(out["advice"], mv["id"], chosen=out["models_chosen"])
+    print(f"  variables the models will use (and how to drop or keep one): atlas variables {mv['id']}")
+
     print("\nNext:")
     step = 1
     fixable = [
@@ -291,8 +329,8 @@ def print_started(out: dict[str, Any], project: str) -> None:
     ]
     if fixable or blocking:
         print(
-            f"  {step}. decide the findings. accepted = apply ATLAS's fix (drop the column or the duplicate rows),"
-            " justified = keep it and say why, dismissed = the finding is wrong:"
+            f"  {step}. decide the findings. accepted = apply ATLAS's fix, justified = keep it and say why, "
+            "dismissed = the finding is wrong:"
         )
         for f in sorted({x["finding_id"]: x for x in blocking + fixable}.values(), key=findings.index):
             kind = (f.get("proposed_action") or {}).get("kind") or "review"
@@ -308,9 +346,24 @@ def print_started(out: dict[str, Any], project: str) -> None:
         target_mv = "<new mission id>"
     else:
         target_mv = mv["id"]
-    print(f"  {step}. atlas run {target_mv} --approve --work    # trains baseline + logistic, prints run id")
+    print(f"  {step}. atlas run {target_mv} --approve --work    # trains the models you picked")
+    print("     atlas compare <run id>                     # which model won, and is it really better")
+    print("     atlas weights <run id>                     # what each model relies on")
     print(
-        f"  {step + 1}. atlas lock <run id> --work                 # pick the winner, open the holdout once"
+        f"  {step + 1}. atlas lock <run id> --work                 # lock your pick, score the sealed holdout once"
     )
     print(f"  {step + 2}. atlas report <run id> --out reports/{c['mission_id']}.md")
-    print(f"\nWatch it live: atlas serve, then open project {project!r} in the command center.")
+    print(f"\nSee it all in the browser: atlas serve, then open project {project!r}.")
+
+
+def print_advice(adv: dict[str, Any], mission_version_id: str, chosen: bool = True) -> None:
+    print("\nModels. What ATLAS sees in your data:")
+    for fact in adv["facts"]:
+        print(f"  - {fact}")
+    for m in adv["models"]:
+        mark = "x" if m["model"] in adv.get("current", []) else " "
+        print(f"  [{mark}] {m['title']:<20} {m['fit']:<13} {'; '.join(m['reasons'])}")
+    names = ", ".join(MODEL_INFO[m]["title"] for m in adv["recommended"])
+    print(f"  ATLAS would try: {names}. {adv['note']}")
+    print("  [x] = set to train. " + ("All three by default; to pick:" if not chosen else "To change:"))
+    print(f"     atlas models {mission_version_id} --use {' '.join(adv['recommended'])}")

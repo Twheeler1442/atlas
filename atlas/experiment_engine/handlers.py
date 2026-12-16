@@ -18,6 +18,7 @@ from atlas.data_engine.splits import SplitError, build_split, labels
 from atlas.evaluation.compare import compare, eligibility
 from atlas.evaluation.holdout import HoldoutAccessDenied, open_holdout
 from atlas.evaluation.metrics import GroupBootstrap, metric_records, paired_delta
+from atlas.evaluation.weights import model_weights
 from atlas.evidence.reproduce import environment_fingerprint
 from atlas.experiment_engine.adapters import AdapterError, get_adapter
 from atlas.feature_engine import FeaturePlan, build_preprocessor, fitted_summary, plan_features
@@ -244,6 +245,9 @@ def handle_trial(atlas: Atlas, task: dict[str, Any], worker_id: str) -> dict[str
         ci_label=f"entity bootstrap over {ctx.mission.entity_key}",
     )
     duration = time.perf_counter() - t0
+    weights = model_weights(
+        pipe, spec["adapter"], plan, X.iloc[val_idx], y[val_idx], ctx.mission.metric.name, seed
+    )
     fitted = fitted_summary(pipe.named_steps["features"])
     pred_hash = _predictions_hash(val_idx, y[val_idx], p_val)
     split_manifest = atlas.store.get_json(split["manifest_artifact_id"])
@@ -285,6 +289,7 @@ def handle_trial(atlas: Atlas, task: dict[str, Any], worker_id: str) -> dict[str
             for m in records
         },
         "predictions_hash": pred_hash,
+        "weights": weights,
         "timing": {"duration_s": round(duration, 4), "finished_at": utcnow()},
         "environment": environment_fingerprint(),
         "reproduces_trial_id": spec.get("reproduces_trial_id"),
@@ -375,6 +380,29 @@ def handle_trial(atlas: Atlas, task: dict[str, Any], worker_id: str) -> dict[str
 # --------------------------------------------------------------------- evaluate
 
 
+def _model_choice(atlas: Atlas, ctx: RunContext, result: dict[str, Any], predictions: dict) -> dict[str, Any]:
+    """Best model overall against the best of each other model type, on the comparison's own resamples."""
+    from atlas.model_advice import choice_verdict
+
+    primary = ctx.mission.metric.name
+    board = [r for r in result["leaderboard"] if r["trial_id"] != result.get("baseline_trial_id")]
+    firsts: dict[str, str] = {}
+    for r in board:
+        firsts.setdefault(r["adapter"], r["trial_id"])
+    paired: dict[str, dict[str, Any]] = {}
+    if len(firsts) > 1:
+        best_id = next(iter(firsts.values()))
+        bp = predictions[best_id]
+        resamples = GroupBootstrap(
+            bp["groups"], n_resamples=atlas.n_resamples, seed=ctx.mission.validation.seed
+        ).indices()
+        for tid in list(firsts.values())[1:]:
+            op = predictions[tid]
+            if np.array_equal(op["row"], bp["row"]):
+                paired[tid] = paired_delta(primary, bp["y"], bp["p"], op["p"], resamples)
+    return choice_verdict(result, paired)
+
+
 def handle_evaluate(atlas: Atlas, task: dict[str, Any], worker_id: str) -> dict[str, Any]:
     ctx = RunContext(atlas, task["run_id"])
     eligible, ineligible = eligibility(atlas.db, task["run_id"])
@@ -401,6 +429,7 @@ def handle_evaluate(atlas: Atlas, task: dict[str, Any], worker_id: str) -> dict[
     )
     result["run_id"] = task["run_id"]
     result["mission_version_id"] = ctx.mission_version_id
+    result["model_choice"] = _model_choice(atlas, ctx, result, predictions)
 
     def write(conn) -> dict[str, Any]:
         art = atlas.store.put_json(
