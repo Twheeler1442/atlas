@@ -1,5 +1,17 @@
 # ATLAS: autonomous machine learning engineering system
 
+<p>
+<a href="https://codespaces.new/Twheeler1442/atlas?quickstart=1"><img alt="Open ATLAS in GitHub Codespaces" src="https://img.shields.io/badge/%E2%96%B6%20Open%20in%20Codespaces-1A355E?style=for-the-badge&logo=github&logoColor=white"></a>
+<a href="#quick-start"><img alt="Run ATLAS on your computer" src="https://img.shields.io/badge/Run%20on%20your%20computer-BF8400?style=for-the-badge&logo=python&logoColor=white"></a>
+<a href="#measured-results"><img alt="ATLAS measured results" src="https://img.shields.io/badge/See%20the%20results-576674?style=for-the-badge&logo=readthedocs&logoColor=white"></a>
+</p>
+
+| Where | How |
+|---|---|
+| **In your browser** | **Open in Codespaces** builds a ready environment, runs the full demo (about 30 s) and opens the ATLAS command center in a browser tab with that run loaded. Codespaces uses the visitor's own free GitHub hours. |
+| **On your computer** | Python 3.11+: `pip install -e ".[dev]"`, then `python -m atlas.cli demo` and `python -m atlas.cli serve` (command center on http://127.0.0.1:8000). See Quick start. |
+| **Just the results** | [Measured results](#measured-results): every number comes from the demo run and reproduces exactly. |
+
 ATLAS turns a dataset and an objective into a defensible machine learning experiment: it investigates the data,
 blocks work when it finds leakage, versions every decision, trains against a real baseline with fold-safe
 preprocessing, compares candidates with honest uncertainty, keeps the holdout sealed until a selection is locked,
