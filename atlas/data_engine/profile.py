@@ -122,6 +122,7 @@ def profile_frame(
     target: str | None = None,
     entity_key: str | None = None,
     prediction_timestamp: str | None = None,
+    positive_label: int | str = 1,
 ) -> dict[str, Any]:
     dup_mask = df.duplicated(keep="first")
     out: dict[str, Any] = {
@@ -144,7 +145,7 @@ def profile_frame(
             "missing": int(y.isna().sum()),
             "classes": {str(k): int(v) for k, v in vc.items()},
             "n_classes": int(len(vc)),
-            "positive_rate": _f((y == 1).mean()) if len(vc) else None,
+            "positive_rate": _f((y == positive_label).mean()) if len(vc) else None,
         }
     if entity_key and prediction_timestamp and {entity_key, prediction_timestamp} <= set(df.columns):
         key_dups = df.duplicated(subset=[entity_key, prediction_timestamp], keep="first")

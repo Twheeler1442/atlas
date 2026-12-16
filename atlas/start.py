@@ -1,0 +1,316 @@
+"""`atlas start`: point ATLAS at your own file.
+
+Without column names it only reads the file and suggests which column is the target, the row ID and the
+date. With them it registers the file, writes mission contract v1 and runs the investigation, then prints
+the next commands with the real IDs filled in. Nothing is trained here: runs stay gated behind the findings.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from atlas.contracts import FindingStatus
+from atlas.data_engine.profile import parse_datetime
+from atlas.service import Atlas, CommandRejected
+
+TEMPLATE = Path(__file__).resolve().parent.parent / "config" / "missions" / "telecom_churn_30d.json"
+SPLITS = ("temporal", "stratified_random", "group")
+METRICS = {
+    "average_precision": "maximize",
+    "roc_auc": "maximize",
+    "log_loss": "minimize",
+    "brier": "minimize",
+}
+_POSITIVE_WORDS = ("1", "true", "yes", "y", "t", "positive", "churned", "churn", "fraud", "default", "won")
+
+
+def read_file(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        raise CommandRejected(f"{path} does not exist")
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        return pd.read_csv(path, low_memory=False)
+    if suffix == ".parquet":
+        return pd.read_parquet(path)
+    raise CommandRejected(f"{path.name}: ATLAS reads .csv or .parquet files")
+
+
+@dataclass
+class Suggestions:
+    target: list[str] = field(default_factory=list)
+    entity: list[str] = field(default_factory=list)
+    date: list[str] = field(default_factory=list)
+
+
+def _is_date(s: pd.Series) -> bool:
+    if pd.api.types.is_datetime64_any_dtype(s):
+        return True
+    if pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
+        return False
+    sample = s.dropna().astype(str).head(200)
+    return len(sample) > 0 and parse_datetime(sample).notna().mean() >= 0.95
+
+
+def suggest(df: pd.DataFrame) -> Suggestions:
+    out = Suggestions()
+    n = len(df)
+    for name in df.columns:
+        s = df[name]
+        nunique = s.dropna().nunique()
+        low = name.lower()
+        if nunique == 2:
+            out.target.append(name)
+        id_like = (
+            low == "id"
+            or low.endswith(("_id", "id", "_key"))
+            or (n and nunique / n > 0.5 and s.dtype == object)
+        )
+        if id_like and not _is_date(s):
+            out.entity.append(name)
+        if _is_date(s):
+            out.date.append(name)
+    # names that sound like an outcome first, then later columns (targets usually sit at the end)
+    order = {c: i for i, c in enumerate(df.columns)}
+    outcome = re.compile(
+        r"churn|cancel|target|label|outcome|default|fraud|convert|respon|attrit|survived|left|closed|won|lost|^y$|^is_"
+    )
+    out.target.sort(key=lambda c: (not outcome.search(c.lower()), -order[c]))
+    out.entity.sort(key=lambda c: (not c.lower().endswith("_id"), c))
+    return out
+
+
+def column_table(df: pd.DataFrame) -> list[str]:
+    rows = [f"  {'column':<28} {'type':<10} {'distinct':>8}  example"]
+    for name in df.columns:
+        s = df[name]
+        ex = s.dropna().head(1)
+        rows.append(
+            f"  {str(name)[:28]:<28} {str(s.dtype)[:10]:<10} {s.dropna().nunique():>8}  "
+            f"{str(ex.iloc[0])[:30] if len(ex) else '(empty)'}"
+        )
+    return rows
+
+
+def resolve_positive_label(s: pd.Series, given: str | None) -> int | str:
+    values = list(s.dropna().unique())
+    if len(values) != 2:
+        raise CommandRejected(
+            f"target {s.name!r} has {len(values)} distinct values; ATLAS predicts a yes/no outcome, "
+            "so the target needs exactly two"
+        )
+    numeric = pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s)
+    if given is not None:
+        label: int | str = int(float(given)) if numeric else given
+        if not any(v == label for v in values):
+            raise CommandRejected(f"--positive-label {given!r} is not one of the target's values {values}")
+        return label
+    for word in _POSITIVE_WORDS:
+        for v in values:
+            if str(v).strip().lower() == word:
+                return int(v) if numeric else str(v)
+    raise CommandRejected(
+        f"can't tell which value of {s.name!r} counts as the positive outcome ({values}); "
+        "pass --positive-label"
+    )
+
+
+def slug(text: str) -> str:
+    s = re.sub(r"[^a-z0-9_\-]+", "_", text.lower()).strip("_")
+    return (s or "mission")[:64]
+
+
+def build_contract(
+    df: pd.DataFrame,
+    *,
+    dataset_version_id: str,
+    name: str,
+    target: str,
+    entity: str,
+    date: str,
+    positive_label: str | None,
+    horizon_days: int,
+    split: str,
+    metric: str,
+    exclude: list[str],
+) -> dict[str, Any]:
+    missing = [c for c in (target, entity, date, *exclude) if c not in df.columns]
+    if missing:
+        raise CommandRejected(f"not columns in this file: {', '.join(missing)}")
+    if len({target, entity, date}) < 3:
+        raise CommandRejected("--target, --id and --date must be three different columns")
+    if split == "temporal" and parse_datetime(df[date]).notna().mean() < 0.5:
+        raise CommandRejected(
+            f"{date!r} doesn't parse as dates in most rows; a temporal split needs real dates "
+            "(or use --split stratified_random)"
+        )
+    label = resolve_positive_label(df[target], positive_label)
+    c = json.loads(TEMPLATE.read_text())
+    c.update(
+        mission_id=slug(name),
+        dataset_version_id=dataset_version_id,
+        objective=f"Predict {target} = {label} for each {entity} at {date}",
+        purpose="",
+        target=target,
+        positive_label=label,
+        entity_key=entity,
+        prediction_timestamp=date,
+        horizon_days=horizon_days,
+        excluded_features=exclude,
+    )
+    c["validation"]["strategy"] = split
+    if split == "group":
+        c["validation"]["group_key"] = entity
+    c["metric"] = {"name": metric, "direction": METRICS[metric], "min_improvement": 0.0}
+    return c
+
+
+def start(
+    a: Atlas,
+    path: Path,
+    *,
+    project: str = "my-project",
+    name: str | None = None,
+    target: str | None = None,
+    entity: str | None = None,
+    date: str | None = None,
+    positive_label: str | None = None,
+    horizon_days: int = 30,
+    split: str = "temporal",
+    metric: str = "average_precision",
+    exclude: list[str] | None = None,
+    actor: str = "user:cli",
+) -> dict[str, Any]:
+    """Returns {"mode": "inspect", ...} when columns are missing, else the registered ids and findings."""
+    df = read_file(path)
+    if not (target and entity and date):
+        return {
+            "mode": "inspect",
+            "rows": len(df),
+            "columns": list(df.columns),
+            "suggest": suggest(df),
+            "df": df,
+        }
+    pid = a.ensure_project(project)
+    # validate against the file before anything is registered
+    build_contract(
+        df,
+        dataset_version_id="pending",
+        name=name or path.stem,
+        target=target,
+        entity=entity,
+        date=date,
+        positive_label=positive_label,
+        horizon_days=horizon_days,
+        split=split,
+        metric=metric,
+        exclude=exclude or [],
+    )
+    dv = a.ingest(pid, path.name, path.read_bytes())
+    contract = build_contract(
+        df,
+        dataset_version_id=dv["id"],
+        name=name or path.stem,
+        target=target,
+        entity=entity,
+        date=date,
+        positive_label=positive_label,
+        horizon_days=horizon_days,
+        split=split,
+        metric=metric,
+        exclude=exclude or [],
+    )
+    existing = a.db.one(
+        "SELECT current_version FROM missions WHERE project_id = ? AND name = ?",
+        (pid, contract["mission_id"]),
+    )
+    if existing:
+        contract["version"] = existing["current_version"] + 1
+    mv = a.create_mission_version(pid, contract, created_by=actor, reason="initial contract from atlas start")
+    inv = a.investigate(mv["id"])
+    return {
+        "mode": "started",
+        "dataset": dv,
+        "mission": mv,
+        "contract": contract,
+        "findings": inv["findings"],
+    }
+
+
+def print_inspect(path: Path, out: dict[str, Any]) -> None:
+    s: Suggestions = out["suggest"]
+    print(
+        f"{path.name}: {out['rows']} rows, {len(out['columns'])} columns. Nothing has been registered yet.\n"
+    )
+    print("\n".join(column_table(out["df"])))
+    print("\nATLAS needs three columns:")
+    print(
+        "  --target  the yes/no outcome to predict      suggested: "
+        + (", ".join(s.target[:3]) or "none found")
+    )
+    print(
+        "  --id      what each row is about (customer)   suggested: "
+        + (", ".join(s.entity[:3]) or "none found")
+    )
+    print(
+        "  --date    when the prediction is made         suggested: "
+        + (", ".join(s.date[:3]) or "none found")
+    )
+    t, e, d = (s.target or ["TARGET"])[0], (s.entity or ["ID"])[0], (s.date or ["DATE"])[0]
+    print(f"\nThen run:\n  atlas start {path} --target {t} --id {e} --date {d}")
+
+
+def print_started(out: dict[str, Any], project: str) -> None:
+    dv, mv, c, findings = out["dataset"], out["mission"], out["contract"], out["findings"]
+    print(
+        f"registered {dv['id']}  {dv['n_rows']} rows x {dv['n_columns']} columns"
+        + ("  (same file was already registered)" if dv.get("duplicate_of") else "")
+    )
+    print(f"mission    {mv['id']}  {c['mission_id']} v{mv['version']}: {c['objective']}")
+    print(
+        f"           split {c['validation']['strategy']}, metric {c['metric']['name']}, "
+        f"models: baseline vs logistic regression, 20% holdout sealed until you lock a selection"
+    )
+    open_ = [f for f in findings if f["status"] == FindingStatus.OPEN]
+    blocking = [f for f in open_ if f["severity"] in ("critical", "high")]
+    print(f"\ninvestigation: {len(findings)} findings; {len(blocking)} block training until you decide them")
+    for f in findings:
+        cols = ",".join(f["affected_columns"]) or "-"
+        print(
+            f"  {f['finding_id']}  {f['severity']:<8} {f['status']:<9} {f['check']:<32} {cols:<22} {f['summary']}"
+        )
+    print("\nNext:")
+    step = 1
+    fixable = [
+        f for f in open_ if (f.get("proposed_action") or {}).get("kind") not in (None, "review", "no_action")
+    ]
+    if fixable or blocking:
+        print(
+            f"  {step}. decide the findings. accepted = apply ATLAS's fix (drop the column or the duplicate rows),"
+            " justified = keep it and say why, dismissed = the finding is wrong:"
+        )
+        for f in sorted({x["finding_id"]: x for x in blocking + fixable}.values(), key=findings.index):
+            kind = (f.get("proposed_action") or {}).get("kind") or "review"
+            print(
+                f'     atlas resolve {f["finding_id"]} --status accepted --rationale "..."   '
+                f"# {f['severity']}: {kind} {','.join(f['affected_columns'])}"
+            )
+        print("     info findings are notes; they don't block anything.")
+        step += 1
+        print(f"  {step}. atlas apply {mv['id']}          # new mission version with the accepted fixes")
+        print("     atlas investigate <new mission id>")
+        step += 1
+        target_mv = "<new mission id>"
+    else:
+        target_mv = mv["id"]
+    print(f"  {step}. atlas run {target_mv} --approve --work    # trains baseline + logistic, prints run id")
+    print(
+        f"  {step + 1}. atlas lock <run id> --work                 # pick the winner, open the holdout once"
+    )
+    print(f"  {step + 2}. atlas report <run id> --out reports/{c['mission_id']}.md")
+    print(f"\nWatch it live: atlas serve, then open project {project!r} in the command center.")

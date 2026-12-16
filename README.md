@@ -2,14 +2,15 @@
 
 <p>
 <a href="https://codespaces.new/Twheeler1442/atlas?quickstart=1"><img alt="Open ATLAS in GitHub Codespaces" src="https://img.shields.io/badge/%E2%96%B6%20Open%20in%20Codespaces-1A355E?style=for-the-badge&logo=github&logoColor=white"></a>
-<a href="#quick-start"><img alt="Run ATLAS on your computer" src="https://img.shields.io/badge/Run%20on%20your%20computer-BF8400?style=for-the-badge&logo=python&logoColor=white"></a>
+<a href="#use-it-on-your-own-data"><img alt="Use ATLAS on your own data" src="https://img.shields.io/badge/Use%20your%20own%20data-BF8400?style=for-the-badge&logo=databricks&logoColor=white"></a>
+<a href="#quick-start"><img alt="Run ATLAS on your computer" src="https://img.shields.io/badge/Run%20on%20your%20computer-576674?style=for-the-badge&logo=python&logoColor=white"></a>
 <a href="#measured-results"><img alt="ATLAS measured results" src="https://img.shields.io/badge/See%20the%20results-576674?style=for-the-badge&logo=readthedocs&logoColor=white"></a>
 </p>
 
 | Where | How |
 |---|---|
-| **In your browser** | **Open in Codespaces** builds a ready environment (first launch takes 2 to 3 minutes), runs the full demo and opens the ATLAS command center in a preview tab inside the editor with that run loaded. For a full browser tab, open the **Ports** tab and click the globe next to *ATLAS command center*. If the page isn't up, run `bash .devcontainer/start.sh` in the terminal. Codespaces uses the visitor's own free GitHub hours. |
-| **On your computer** | Python 3.11+: `pip install -e ".[dev]"`, then `python -m atlas.cli demo` and `python -m atlas.cli serve` (command center on http://127.0.0.1:8000). See Quick start. |
+| **In your browser** | **Open in Codespaces** builds a ready environment (2 to 3 minutes the first time) and opens the command center in a preview tab, with [`data/README.md`](data/README.md) open beside it. Drag your CSV onto the `data` folder and run `atlas start data/your_file.csv`. A demo run is preloaded so the command center isn't empty. For a full browser tab, open the **Ports** tab and click the globe next to *ATLAS command center*. If the page isn't up, run `bash .devcontainer/start.sh`. Codespaces uses the visitor's own free GitHub hours. |
+| **On your computer** | Python 3.11+: `pip install -e ".[dev]"`, put your file in `data/`, run `atlas start data/your_file.csv`. See [Quick start](#quick-start). |
 | **Just the results** | [Measured results](#measured-results): every number comes from the demo run and reproduces exactly. |
 
 ATLAS turns a dataset and an objective into a defensible machine learning experiment: it investigates the data,
@@ -23,6 +24,34 @@ deployment, monitoring, 3D command center) are planned and labeled as such below
 (an approval-gated workflow orchestrator) is preserved in git history at `6b207a3`.
 
 ![Command center](docs/command-center.png)
+
+## Use it on your own data
+
+ATLAS today builds **yes/no prediction models** (will this customer cancel, will this invoice default) and needs
+three columns: the **outcome**, an **ID** for what each row is about, and the **date** the prediction is made.
+It trains a prior baseline and logistic regression, and recommends the model only if it beats the baseline by a
+margin you set, measured on rows it hasn't seen. Tree models are Phase 5.
+
+```bash
+# 1. put your file in data/ (it's git-ignored), then let ATLAS look at it. Nothing is registered yet.
+atlas start data/customers.csv
+#    -> lists your columns and suggests --target, --id and --date
+
+# 2. register it, write the mission contract, run the leak and quality checks
+atlas start data/customers.csv --target cancelled --id customer_id --date as_of
+#    -> prints every finding and your next commands with the real IDs filled in
+
+# 3. decide the blocking findings, then train, lock and report
+atlas resolve <finding id> --status accepted --rationale "only known after cancellation"
+atlas apply <mission id>
+atlas run <new mission id> --approve --work
+atlas lock <run id> --work
+atlas report <run id> --out reports/customers.md
+```
+
+Targets can be 1/0, Yes/No or True/False (`--positive-label` for anything else). `--split` picks `temporal`
+(default: train on the past, score the future), `group` (each ID stays on one side) or `stratified_random`.
+`--exclude` drops columns up front. Full guide, flags and limits: [`data/README.md`](data/README.md).
 
 ## Measured results
 
@@ -42,7 +71,7 @@ scikit-learn 1.10.0. Same code and seed give the same numbers. Intervals are 95%
 | Holdout reads refused | 2 of 2 (a trial task before the lock, a second look after the final test) |
 | Reproduction of the selected trial | exact: same dataset, split and feature-plan hashes, identical validation predictions, metric differences 0.0 |
 | Leakage ablation, validation AP | leak kept in: 0.9096; leak excluded: 0.1694 ([`scripts/leakage_ablation.py`](scripts/leakage_ablation.py)) |
-| Tests | 89 passing in about 25 s, including a real worker process killed mid-trial (exit 137) and recovered with no duplicate result |
+| Tests | 94 passing in about 20 s, including a real worker process killed mid-trial (exit 137) and recovered with no duplicate result |
 | Full demo wall time | about 28 s |
 
 The holdout score is lower than validation. That is expected and reported as-is: four candidates were compared on
@@ -111,11 +140,11 @@ flowchart LR
 python -m venv .venv && source .venv/bin/activate     # Windows: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 python -m atlas.cli demo        # full Phase 0-2 slice, about 30 s on a 2-vCPU machine
-python -m pytest                # 89 tests
+python -m pytest                # 94 tests
 python -m atlas.cli serve       # command center on http://127.0.0.1:8000
 ```
 
-Step by step instead of the demo:
+Your own data: see [Use it on your own data](#use-it-on-your-own-data). The demo, step by step:
 
 ```bash
 atlas generate --out datasets/demo/telecom_churn.csv

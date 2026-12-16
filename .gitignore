@@ -12,3 +12,7 @@ __pycache__/
 datasets/demo/*.csv
 datasets/demo/*.parquet
 reports/
+
+# your own data stays local
+data/*
+!data/README.md

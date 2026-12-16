@@ -25,6 +25,7 @@ from atlas.contracts import (
     RunState,
     Sensitivity,
     Severity,
+    SplitStrategy,
     TaskKind,
     TaskState,
 )
@@ -280,7 +281,11 @@ class Atlas:
         c = MissionContract.model_validate(mv["contract"])
         df = self.load_frame(c.dataset_version_id)
         profile = profile_frame(
-            df, target=c.target, entity_key=c.entity_key, prediction_timestamp=c.prediction_timestamp
+            df,
+            target=c.target,
+            entity_key=c.entity_key,
+            prediction_timestamp=c.prediction_timestamp,
+            positive_label=c.positive_label,
         )
         ctx = {"dataset_version_id": c.dataset_version_id, "mission_version_id": mission_version_id}
         findings = run_investigation(df, profile, c, ctx)
@@ -467,6 +472,7 @@ class Atlas:
         new_excluded = list(c.excluded_features)
         applied = []
         dataset_version_id = c.dataset_version_id
+        validation = c.validation.model_dump()
         for f in accepted:
             act = f["proposed_action"]
             if act["kind"] == ActionKind.EXCLUDE_FEATURE and act["column"] not in new_excluded:
@@ -478,9 +484,18 @@ class Atlas:
                 applied.append(
                     f"deduplicate rows -> dataset version {dataset_version_id} ({f['finding_id']})"
                 )
+            elif (
+                act["kind"] == ActionKind.CHANGE_SPLIT_STRATEGY
+                and validation["strategy"] != SplitStrategy.GROUP
+            ):
+                # keep every row of an entity on one side of each split
+                validation.update(strategy=SplitStrategy.GROUP.value, group_key=c.entity_key)
+                applied.append(f"group split on {c.entity_key} ({f['check']}, {f['finding_id']})")
         if not applied:
             return None
-        new = c.with_changes(excluded_features=new_excluded, dataset_version_id=dataset_version_id)
+        new = c.with_changes(
+            excluded_features=new_excluded, dataset_version_id=dataset_version_id, validation=validation
+        )
         return self.create_mission_version(mv["project_id"], new, created_by=actor, reason="; ".join(applied))
 
     # ------------------------------------------------------------------ runs
@@ -500,6 +515,14 @@ class Atlas:
             ):
                 reasons.append(
                     f"finding {f['finding_id']} was accepted but {act['column']} is still a feature; create the new mission version"
+                )
+            if (
+                f["status"] == FindingStatus.ACCEPTED
+                and act["kind"] == ActionKind.CHANGE_SPLIT_STRATEGY
+                and c.validation.strategy != SplitStrategy.GROUP
+            ):
+                reasons.append(
+                    f"finding {f['finding_id']} was accepted but the split is still {c.validation.strategy}; create the new mission version"
                 )
         if c.autonomy_mode == AutonomyMode.OBSERVER:
             reasons.append("observer mode does not execute jobs")

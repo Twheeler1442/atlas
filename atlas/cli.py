@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from atlas.config import load_settings
 from atlas.contracts import Disposition, FindingStatus
 from atlas.data_engine.synthetic import DATA_DICTIONARY, SyntheticConfig, generate
@@ -70,6 +72,31 @@ def cmd_generate(args) -> None:
         json.dumps({**manifest, "data_dictionary": DATA_DICTIONARY}, indent=2)
     )
     print(f"{len(df)} rows -> {out} (manifest: {out.with_suffix('.manifest.json')})")
+
+
+def cmd_start(args) -> None:
+    from atlas.start import print_inspect, print_started, start
+
+    path = Path(args.path)
+    out = start(
+        Atlas(),
+        path,
+        project=args.project,
+        name=args.name,
+        target=args.target,
+        entity=args.id,
+        date=args.date,
+        positive_label=args.positive_label,
+        horizon_days=args.horizon_days,
+        split=args.split,
+        metric=args.metric,
+        exclude=args.exclude,
+        actor=args.actor,
+    )
+    if out["mode"] == "inspect":
+        print_inspect(path, out)
+    else:
+        print_started(out, args.project)
 
 
 def cmd_ingest(args) -> None:
@@ -356,6 +383,22 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--actor", default="user:cli")
         return sp
 
+    st = add(
+        "start", cmd_start, "use your own CSV or Parquet: suggest columns, or register it and run the checks"
+    )
+    st.add_argument("path")
+    st.add_argument("--target", help="the yes/no outcome column to predict")
+    st.add_argument("--id", help="the column that says what each row is about (customer, account)")
+    st.add_argument("--date", help="the column that says when each prediction is made")
+    st.add_argument("--positive-label", help="which target value counts as yes (guessed for 1/true/yes)")
+    st.add_argument("--horizon-days", type=int, default=30, help="how far ahead the outcome is measured")
+    st.add_argument("--split", choices=["temporal", "stratified_random", "group"], default="temporal")
+    st.add_argument(
+        "--metric", choices=["average_precision", "roc_auc", "log_loss", "brier"], default="average_precision"
+    )
+    st.add_argument("--exclude", nargs="*", default=[], help="columns never to use as features")
+    st.add_argument("--name", help="mission name (default: the file name)")
+    st.add_argument("--project", default="my-project")
     add("init", cmd_init, "create the metadata store and artifact directories")
     g = add("generate", cmd_generate, "write the synthetic telecom churn dataset")
     g.add_argument("--seed", type=int, default=7)
@@ -420,6 +463,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except IngestionError as exc:
         print(f"ingestion failed ({exc.code}): {exc.message}")
+        return 2
+    except ValidationError as exc:
+        print("rejected:")
+        for e in exc.errors():
+            print(f"  {'.'.join(str(p) for p in e['loc']) or 'input'}: {e['msg']}")
         return 2
     return 0
 
