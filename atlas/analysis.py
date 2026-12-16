@@ -118,6 +118,12 @@ def create_analysis(a: Atlas, body: dict[str, Any], actor: str) -> dict[str, Any
         models=body.get("models"),
         date_features=body.get("date_features", True),
     )
+    existing = a.db.one(
+        "SELECT current_version FROM missions WHERE project_id = ? AND name = ?",
+        (dv["project_id"], contract["mission_id"]),
+    )
+    if existing:
+        contract["version"] = existing["current_version"] + 1
     mv = a.create_mission_version(
         dv["project_id"], contract, created_by=actor, reason="goal confirmed in the browser"
     )
@@ -174,9 +180,10 @@ def capacity(a: Atlas, trial_id: str, list_sizes: list[int] | None = None) -> di
     y, p = f["y"].to_numpy(), f["p"].to_numpy()
     n, pos = len(y), int(y.sum())
     if list_sizes is None:
-        list_sizes = sorted(
-            {k for k in (100, round(n * 0.05), round(n * 0.10), round(n * 0.20)) if 0 < k <= n}
-        )
+        list_sizes = []
+        for k in sorted({k for k in (100, round(n * 0.05), round(n * 0.10), round(n * 0.20)) if 0 < k <= n}):
+            if not list_sizes or k > list_sizes[-1] * 1.1:  # skip sizes within 10% of the previous one
+                list_sizes.append(k)
     order = np.argsort(-p, kind="mergesort")
     rows = []
     for k in list_sizes:

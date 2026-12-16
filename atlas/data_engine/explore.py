@@ -151,7 +151,22 @@ def column_summaries(
             values = s.astype(float).to_numpy()
             ok = ~np.isnan(values)
             if x.nunique() <= 12:
-                for v in sorted(x.unique()):
+                uniq = sorted(x.unique())
+                for j, v in enumerate(uniq):
+                    rest = ok & (values >= v)
+                    # pool the tail once it holds under 5% of rows, so tiny groups don't show wild rates
+                    if j >= 2 and j < len(uniq) - 1 and rest.sum() < 0.05 * ok.sum():
+                        bars.append(
+                            {
+                                "label": f"{v:g} or more",
+                                "count": int(rest.sum()),
+                                "min": float(v),
+                                "max": float(uniq[-1]),
+                                "max_inclusive": True,
+                                **_rate(yy, rest),
+                            }
+                        )
+                        break
                     m = ok & (values == v)
                     bars.append(
                         {

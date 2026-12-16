@@ -37,3 +37,16 @@ jobs:
           path: |
             demo.txt
             reports/*.md
+  browser:
+    runs-on: ubuntu-latest
+    env:
+      ATLAS_ENV: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]" playwright==1.66.0
+      - run: python -m playwright install --with-deps chromium
+      - name: Browser tests (release path, out-of-order switching, 390 and 1440 px, keyboard)
+        run: python -m pytest tests/browser -v

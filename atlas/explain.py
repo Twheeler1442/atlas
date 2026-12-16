@@ -22,33 +22,33 @@ _TEXT: dict[str, dict[str, str]] = {
         "what": "{col} is filled in after the moment you'd make the prediction.",
         "why": "A model trained with it learns from the answer itself, so it looks brilliant in testing and fails "
         "in real use, where that value doesn't exist yet. This is the most common way models get fooled.",
-        "recommend": "Accept: drop {col}.",
+        "recommend": "Exclude {col}.",
     },
     "target_proxy": {
         "what": "{col} on its own almost perfectly predicts the outcome.",
         "why": "Variables that good are usually a side effect of the outcome (a cancellation call logged because "
         "the customer was leaving), not a cause you can use ahead of time.",
-        "recommend": "Accept (drop it) unless you're sure {col} is known before the prediction date; then "
-        "mark it justified and say how you know.",
+        "recommend": "Exclude {col}, unless you're sure it is known before the prediction date; then keep it "
+        "with a reason that says how you know.",
     },
     "identifier_as_feature": {
         "what": "{col} looks like a row or record ID.",
         "why": "IDs carry no real signal. A model can memorize them or pick up how rows were numbered over time, "
         "which won't hold for new rows.",
-        "recommend": "Accept: drop {col}.",
+        "recommend": "Exclude {col}.",
     },
     "exact_duplicate_rows": {
         "what": "Some rows are exact copies of other rows.",
         "why": "Copies can land on both sides of the train/test split, so the model is tested on rows it already "
         "saw. That inflates scores. They also over-count whatever they describe.",
-        "recommend": "Accept, unless repeated identical rows are real events in your data.",
+        "recommend": "Remove duplicates, unless repeated identical rows are real events in your data.",
     },
     "timestamp_after_prediction_time": {
         "what": "Some values of {col} are dates after the prediction date.",
         "why": "A date from the future can't be known when the prediction is made. If {col} becomes a feature, "
         "those rows leak information.",
-        "recommend": "Justify if {col} isn't used as a feature (raw dates aren't), or if date features are on: "
-        "ATLAS treats future dates as missing. Otherwise accept and drop it.",
+        "recommend": "Keep with a reason: raw dates are never features, and the days-since variable treats dates "
+        "after the prediction date as missing. Exclude {col} if you don't want it used at all.",
     },
     "missing_values": {
         "what": "{col} is blank in some rows.",
@@ -72,13 +72,13 @@ _TEXT: dict[str, dict[str, str]] = {
         "what": "The same {col} appears in many rows, and the split is random.",
         "why": "A random split puts some of a customer's rows in training and others in testing. The model "
         "recognizes the customer instead of learning patterns, and the scores come out too high.",
-        "recommend": "Accept: switch to a group split.",
+        "recommend": "Group by ID.",
     },
     "conflicting_entity_timestamp_rows": {
         "what": "Some {col} values have more than one row for the same date, with different values.",
         "why": "Two different versions of the same customer on the same day means one is wrong or the data was "
         "joined twice. The model can't tell which to believe.",
-        "recommend": "Review the source. Justify if both rows are real (two accounts, say).",
+        "recommend": "Review the source. Keep with a reason if both rows are real (two accounts, say).",
     },
     "split_infeasible": {
         "what": "ATLAS can't divide this data into training, validation and final-test rows the way the mission asks.",

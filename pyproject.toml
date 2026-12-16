@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atlas-ml"
-version = "0.2.0"
+version = "0.3.0"
 description = "ATLAS: local-first, evidence-backed machine learning engineering system (Phases 0-2: foundations, data investigation, first ML vertical slice)"
 readme = "README.md"
 requires-python = ">=3.11"

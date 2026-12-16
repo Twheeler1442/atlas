@@ -25,7 +25,7 @@ from atlas.service import Atlas, CommandRejected, IngestionError
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 
-app = FastAPI(title="ATLAS", version="0.2.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
+app = FastAPI(title="ATLAS", version="0.3.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 

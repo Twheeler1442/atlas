@@ -13,9 +13,9 @@ cat <<'MSG'
 
   ATLAS command center starting (preview tab; Ports tab globe icon for a full browser tab).
 
-  YOUR OWN DATA: drag a CSV onto the data/ folder on the left, then in a new terminal run
-      atlas start data/your_file.csv
-  It suggests the columns and prints the next command. Guide: data/README.md
+  YOUR OWN DATA: in the command center choose New analysis -> Choose a file.
+  The file is stored in this Codespace (GitHub's cloud, your account), not on your computer.
+  Terminal instead? Drag a CSV onto data/ and run: atlas start data/your_file.csv  (guide: data/README.md)
 
 MSG
 exec python -m atlas.cli serve
